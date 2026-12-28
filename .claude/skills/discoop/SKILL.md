@@ -165,21 +165,52 @@ With `--out DIR` or `--zip FILE` the export contains:
   skipped, and do not treat it as a total failure. Files skipped on purpose (`--no-files`, `--max-file-size`) do not
   cause code `9`.
 - Combining `--print` with resuming an export that already has finished channels is rejected (exit `8`).
+- A normal export into a folder that already holds one **replaces its messages** with those of the new run (it warns if
+  something would be left out). To add to an export, use `--update`.
 
-### Incremental updates (`--since-last`)
+### Continuing an existing export (`--update DIR`)
 
 ```
-discoop --plain messages -s "VUT FIT" -c "isc-*" --since-last --out exports/isc-update
+discoop --plain messages --update exports/isc                 # add everything that is new since then
+discoop --plain messages --update exports/isc --overlap 3d    # and read its last 3 days again
 ```
 
-- Downloads only messages newer than the last **successful, complete** export of each channel. State is kept in
-  `sync-state.json` in Discoop's data folder, per account.
+- **This is the way to bring an earlier export up to date.** The folder stays one continuous export: new messages, new
+  messages in old threads, new threads and new files are merged in, nothing it has is lost or downloaded again.
+- Channels, start and options come from the export itself, also from one made by 1.0.0 or 1.1.0. Do not add `-s`, `-c`,
+  `--from`, `--to`, `--last`, `--since-last`, `--out`, `--zip`, `--print` or a profile (exit `8`). You may add
+  `--overlap`, `--max-messages`, `--max-file-size`, `--max-tokens`, `--safe`/`--fast`, `--delay`, `--progress-json`.
+- The summary shows `new_messages`, `updated_from` and `updated_to` next to the totals of the whole export. No news is
+  a success (exit `0`).
+- **Needs version 1.2.0 or newer.** If `discoop messages --help` does not list `--update`, the installed version is
+  older: tell the user that this needs an upgrade and let them do it. Never upgrade yourself, and **never use
+  `--since-last` (or a later `--from`) with `--out` into an existing export folder instead**: an older version replaces
+  the whole export with only the new messages, without a warning. Until the upgrade, use a new folder.
+- The export is not touched until everything new is there. If a run is interrupted, run the same command again. If it
+  says that it only reaches until the interrupted run began, run it once more.
+- Exit `1` with a hint about `--max-messages`: more is new than the limit allows; the export was left unchanged. Run it
+  again with the higher limit the hint names. Exit `1` because another run is writing the export: wait for that one.
+  Never start two runs with the same folder at once.
+- Exit `9`: the export was updated, but a channel, a thread or a file could not be read. What the export had stays,
+  and the next `--update` tries it again. Tell the user what was missing.
+- A plain update does not see edits, reactions and pins of messages it already has: use `--overlap SPAN` (`48h`, `3d`,
+  `2w`) for that. Messages deleted on Discord stay in the export.
+- Refused (exit `8`): a zip (unpack it and update the folder), an export made with `--last`, an unfinished or damaged one.
+
+### Only the news, as a separate export (`--since-last`)
+
+```
+discoop --plain messages -s "VUT FIT" -c "isc-*" --since-last --out exports/isc-news
+```
+
+- Downloads only messages newer than the last **successful, complete** `--since-last` run of each channel. State is
+  kept in `sync-state.json` in Discoop's data folder, per account; a normal export or an `--update` does not change it.
 - Mutually exclusive with `--from`, `--to` and `--last`.
 - A channel with no previous state uses a 24 hour window (with a note). A channel without new messages is skipped
   without requests; its threads are still checked; forums are never skipped.
 - The state advances only after a complete run, and only for channels that were not truncated by `--max-messages`
-  and had no failed files or threads. Use a **new output folder** per incremental run so earlier exports stay
-  intact.
+  and had no failed files or threads. Use a **new output folder** for every run: a target that already holds an
+  export is refused (exit `8`; versions before 1.2.0 replaced it).
 - A disk space check runs before downloading; low disk space fails early.
 
 ## Profiles
@@ -213,15 +244,15 @@ discoop --plain -v messages ...              # show progress notes in plain mode
 | Code | Name | What to do |
 |---|---|---|
 | 0 | OK | Done. |
-| 1 | ERROR | Unexpected error. Re-run with `--debug`, read the message and hint. (`login --browser`: no usable browser, see "Logging in".) |
+| 1 | ERROR | Unexpected error. Read the message and hint, re-run with `--debug`. (`--update`: the export was left as it is, usually a higher `--max-messages` is needed. `login --browser`: no usable browser, see "Logging in".) |
 | 2 | AUTH_REQUIRED | Not logged in (or the browser login was closed or timed out). Never log in yourself: see "Logging in". |
 | 3 | AMBIGUOUS | Several servers/channels match the name. Use the numeric ID. |
 | 4 | NOT_FOUND | Server or channel not found. Check names with `servers` / `channels --refresh`. |
 | 5 | NO_ACCESS | HTTP 403: the account lacks permission for the channel. Do not retry. |
 | 6 | RATE_LIMITED | Wait, then re-run the same command; consider a higher `--delay`. Never switch to `--fast`. |
 | 7 | NETWORK | Network failure. Re-run the same command (exports resume). |
-| 8 | BAD_ARGS | Invalid options (for example `--since-last` with `--from`, `--max-tokens` without `--out`). Fix the command. |
-| 9 | PARTIAL | Finished, but something was skipped or failed. Inspect `manifest.json`, report it. |
+| 8 | BAD_ARGS | Invalid options (for example `--since-last` with `--from`, or into an existing export; `--update` with `-c`). Fix the command. |
+| 9 | PARTIAL | Finished, but something was skipped or failed. Inspect `manifest.json`, report it. After an `--update` the export keeps what it had. |
 | 130 | CANCELLED | Interrupted (Ctrl+C). Re-run the same command to resume. |
 
 Verify the numbers with `discoop agent-guide`, which builds this table from the code (and wins if it differs).
@@ -237,14 +268,23 @@ Verify the numbers with `discoop agent-guide`, which builds this table from the 
 read `parts/part-NNN.md` in order.
 
 **"Update my earlier export."**
-`messages ... --since-last --out exports/NAME-update` -> read only the new export.
+Find its folder (it has a `manifest.json` with `"tool": "discoop"`) -> `messages --update DIR` -> on exit `9` report what
+could not be read -> the news are the messages from `updated_from` on. If `--update` is unknown, the version is older
+than 1.2.0: ask the user to upgrade, do not work around it.
 
 **Command exits with code 2.**
 Stop. Do not run `discoop login` or `discoop login --token`. Tell the user that `discoop login --browser` opens a
 browser window in which they log in themselves, wait for their explicit consent, then run
 `discoop --plain login --browser` (see "Logging in"). Do not try to work around it.
 
-## Known limits (unverified on a real account as of 2026-11-10)
+## Known limits (unverified on a real account as of 2026-12-28)
+
+`messages --update` has only been tested with a fake Discord on Linux: not on a real account, on Windows or macOS, or in
+a folder that a sync program (Google Drive) looks after. Suggest a copy of the folder before the first update of an
+important export. An update cannot tell a channel or thread whose messages were all deleted from one without
+permission (exit `9` each time), an old thread keeps its old name until it is active again, and an export made with
+`--since-last` lacks channels that had no news then. An export of 1.0.0 or 1.1.0 that ended with exit `9` may lack
+threads without saying so; one `--update` with an `--overlap` back to its start finds them.
 
 Real Ctrl+C from a console, forum selection in the TUI, exporting a very large forum, and Linux/macOS have not been
 verified on a real account. An attachment described differently by the API and the CDN may be re-downloaded on a

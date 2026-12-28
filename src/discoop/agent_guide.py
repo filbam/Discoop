@@ -131,8 +131,11 @@ Always follow this sequence: status -> servers -> channels -> messages (or threa
        discoop messages -s "SERVER" -c "CHANNEL" --last 20 --format json --plain
    - Export messages and attachments with live JSON progress on stderr:
        discoop messages -s "SERVER" -c "CHANNEL" --from 7d --out exports/dir --progress-json --plain
-   - Incremental update (download only messages newer than previous export):
-       discoop messages -s "SERVER" -c "CHANNEL" --since-last --out exports/dir --plain
+   - Update an existing export folder (adds only what is new, everything in it stays; no -s or -c needed):
+       discoop messages --update exports/dir --plain
+     Later edits and reactions of its last days too:  --update exports/dir --overlap 3d
+   - Only the news since the last --since-last run, as a separate export (always a NEW folder):
+       discoop messages -s "SERVER" -c "CHANNEL" --since-last --out exports/dir-news --plain
    - Export partitioned by token count for LLM context limits:
        discoop messages -s "SERVER" -c "CHANNEL" --from 30d --out exports/dir --max-tokens 50000 --plain
 
@@ -147,6 +150,12 @@ RULES FOR AI AGENTS
 - Always run large downloads in the default safe mode (--safe) to emulate human pacing and protect the account from bans.
 - If interrupted (Ctrl+C, network error) or if the command exits with code 9 (PARTIAL), re-run the exact same command.
   discoop will automatically resume from `<target>.partial` without re-downloading already completed channels.
+- To continue an earlier export always use `--update DIR`. Never use `--since-last` or a new `--from` with `--out`
+  into a folder that holds an export: that is refused or replaces what the folder has. `--update` needs discoop
+  1.2.0 or newer: if `discoop messages --help` does not list it, tell the user to upgrade, never upgrade yourself.
+- An `--update` never changes the export unless it can add everything. Exit code 1 with a hint about --max-messages:
+  run it again with a higher limit. Exit code 9: something could not be read; the export is updated except for that,
+  and the next `--update` tries it again. Run only one export or update of the same folder at a time.
 - Any update notice is informational and normally appears only in a terminal. If you see an update notice or
   the `discoop doctor` `update` row showing a newer release, tell the user about it; never run
   `uv tool upgrade` or `uv tool install`, and never reinstall `discoop` yourself.

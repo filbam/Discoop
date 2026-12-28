@@ -164,8 +164,9 @@ Export with --out DIR (a folder) or --zip FILE (the same in a zip):
                      N estimated tokens (a message is never split)
 Only a summary is printed; --print adds the messages. Paths in the
 messages are relative to the export. Exporting into the same folder
-again keeps the files already there. A relative DIR or FILE goes to
-the export-dir setting when it is set (discoop config set export-dir).
+again keeps the files already there but replaces the messages (to add
+to them use --update, below). A relative DIR or FILE goes to the
+export-dir setting when it is set (discoop config set export-dir).
 
 
 An export is written channel by channel into DIR.partial (FILE.partial)

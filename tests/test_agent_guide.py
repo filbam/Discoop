@@ -3,10 +3,11 @@
 import re
 from pathlib import Path
 
+import pytest
 import typer
 
 from discoop.agent_guide import build_guide
-from discoop.cli import app as cli_app
+from discoop.cli import app as cli_app, main as cli_main
 from discoop.errors import ExitCode
 
 SKILL_FILE = Path(__file__).resolve().parent.parent / ".claude" / "skills" / "discoop" / "SKILL.md"
@@ -228,6 +229,33 @@ def test_the_guide_and_skill_carry_the_same_update_rule():
         assert phrase in skill_text, f"the skill lacks: {phrase}"
 
     assert "cache, version, update" in skill
+
+
+def test_the_guide_and_skill_continue_an_export_with_update():
+    """They once recommended `--since-last --out` into the export folder, which replaced the export with the news."""
+    guide = build_guide(cli_app)
+    skill = SKILL_FILE.read_text(encoding="utf-8")
+    assert "discoop messages --update exports/dir --plain" in guide
+    assert "discoop --plain messages --update exports/isc" in skill
+    for name, text in (("guide", guide), ("skill", skill)):
+        flat = normalized(text)
+        assert "1.2.0 or newer" in flat, name
+        assert "tell the user" in flat and "never upgrade yourself" in flat, name
+        assert "--overlap 3d" in flat, name
+        update_folders = set(re.findall(r"--update (exports/\S+)", text))
+        news_folders = set(re.findall(r"--since-last --out (exports/\S+)", text))
+        assert update_folders and news_folders and not update_folders & news_folders, name
+
+
+def test_the_options_the_skill_names_for_an_update_exist(capsys):
+    with pytest.raises(SystemExit):
+        cli_main(["--plain", "messages", "--help"])
+    known = set(re.findall(r"--[a-z][a-z-]+", capsys.readouterr().out))
+    assert {"--update", "--overlap"} <= known
+    skill = SKILL_FILE.read_text(encoding="utf-8")
+    section = skill[skill.index("### Continuing an existing export") : skill.index("### Only the news")]
+    named = set(re.findall(r"--[a-z][a-z-]+", section)) - {"--plain", "--help"}
+    assert len(named) > 10 and named <= known
 
 
 def test_the_other_texts_for_agents_say_the_same_in_short():
