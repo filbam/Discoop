@@ -6,6 +6,11 @@ Chronological record of work: what was done, what was decided, incidents, and ne
 
 ## 2026-12-28
 
+**Release 1.2.0 prepared ([ADR 0023](decisions/0023-version-and-single-source.md), [ADR 0024](decisions/0024-releases-tags-and-stable-branch.md)):**
+- **What was done:** `project.version` is `1.2.0`, `uv lock` changed only the version of `discoop` in `uv.lock`, `uv sync` ran, `[Unreleased]` in `CHANGELOG.md` became `## [1.2.0] - 2026-12-28`. The work is on the branch `claude/kind-lamport-o3ypmm`. No tag was created and nothing was pushed.
+- **Verified on Linux:** `uv run pytest` 1612 passed, 1 skipped; `uv lock --check` passes; `scripts/release_notes.py --tag v1.2.0` writes the section and `--tag v1.1.9` is refused; `uv build` makes the wheel and the sdist (no local-only files in it); the wheel installed with `uv tool install` into an isolated folder prints the new version and knows `--update`.
+- **Next (the owner):** merge the branch into `main`, create the annotated tag (`git tag -a v1.2.0 -m "discoop 1.2.0"`) and push both (`git push origin main v1.2.0`). The workflow runs the tests on Windows and macOS for the first time with `--update`; if one fails, no release is made.
+
 **Continue an existing export in place: `discoop messages --update DIR` (P37, [ADR 0027](decisions/0027-update-an-export-in-place.md)):**
 - **What was done:** the implementation with its tests by a first agent; an independent review of it, by a reviewer without the context of the first one, and the fixes; the documents. New modules `existing_export.py` and `lock.py`; changes in `export.py`, `service.py`, `cli.py`, `snowflake.py` and `render/`. Requirement P37, ADR 0027, `README.md`, `design.md`, `discoop agent-guide` and the skill.
 - **The problem was reproduced first** on the code of 1.1.0 with four failing tests: a later export into the same folder dropped the history, `--since-last` into it deleted a channel without news and emptied an export without news, and after a normal export `--since-last` fetched only 24 hours.

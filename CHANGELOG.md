@@ -5,6 +5,8 @@ versions adhere to [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
 An existing export can be continued in place: `discoop messages --update DIR` adds only what is new and leaves one continuous export. `--since-last` can no longer replace an export with only its news.
 
 ### Added
