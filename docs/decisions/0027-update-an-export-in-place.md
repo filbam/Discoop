@@ -71,5 +71,10 @@ The only safe way was to download the whole period again.
   - A channel or thread whose messages were all deleted on Discord looks like one without permission: exit code 9 on each update. The same for an attachment that is gone for good.
   - An update that continues an interrupted one reaches only until that one began, and says so. Run it once more.
   - The lock holds on one computer. If two computers update a shared folder at once, the check before publishing finds it unless both publish in the same moment.
+  - An export of 1.0.0 or 1.1.0 does not say how large its `parts/` may be. The size of the largest part is taken; `--max-tokens` sets another one.
+  - If an update with `--overlap` of such an export is interrupted while it is being published, the next one may only approximate names, tags and times of threads (one warning). No message is lost.
+  - An interrupted normal export that was replacing an export is recognised by its `<DIR>.partial` folder. If that folder is deleted by hand, the mix of old and new files cannot be noticed.
+  - A thread for which Discord gives no last message is only found by the time it was created. `[ASSUMPTION]` Discord gives it for every thread that has messages.
+  - With `--plain` and `--agent` notes are hidden, warnings are not: "No new messages" is only said in the human mode, there it is `new_messages: 0`.
   - The TUI has no `--update`.
 - `[ASSUMPTION]` Never tried on real Discord, a real export of the user, a synchronized folder (Google Drive), Windows or macOS. Verified with a fake server on Linux only.
