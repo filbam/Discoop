@@ -1,0 +1,149 @@
+{
+  "tool": "discoop",
+  "version": "1.0.0",
+  "complete": true,
+  "interrupted": false,
+  "partial": false,
+  "created": "2026-10-30T18:00:00+01:00",
+  "request": {
+    "fingerprint": "18b2a647d109314ed7ed8cdceb0e68e4c772dfe62583d62e235063aa8d35d135",
+    "servers": [
+      "461541385204400138"
+    ],
+    "channels": [
+      "200",
+      "202",
+      "210"
+    ],
+    "from": "2026-10-20T00:00:00+01:00",
+    "to": "2026-10-30T18:00:00+01:00",
+    "last": null,
+    "max_messages": 5000,
+    "include_system": false,
+    "files": true,
+    "max_file_size": 52428800,
+    "threads": true,
+    "since_last": false
+  },
+  "query": {
+    "from": "2026-10-20T00:00:00+01:00",
+    "to": "2026-10-30T18:00:00+01:00",
+    "last": null,
+    "max_messages": 5000,
+    "include_system": false,
+    "mode": "safe",
+    "files": true,
+    "max_file_size": 52428800
+  },
+  "targets": [
+    "200",
+    "202",
+    "210"
+  ],
+  "skipped_channels": [],
+  "truncated": false,
+  "counts": {
+    "channels": 3,
+    "messages": 10,
+    "threads": 4,
+    "thread_messages": 6,
+    "files": 4,
+    "downloaded": 4,
+    "present": 0,
+    "failed": 0,
+    "skipped": 0
+  },
+  "channels": [
+    {
+      "server": {
+        "id": "461541385204400138",
+        "name": "VUT FIT"
+      },
+      "channel": {
+        "id": "200",
+        "name": "project-help"
+      },
+      "messages": 9,
+      "threads": 2,
+      "thread_messages": 3,
+      "files": 3,
+      "truncated": false,
+      "markdown": "channels/project-help.md",
+      "folder": "files/project-help"
+    },
+    {
+      "server": {
+        "id": "461541385204400138",
+        "name": "VUT FIT"
+      },
+      "channel": {
+        "id": "202",
+        "name": "news"
+      },
+      "messages": 1,
+      "files": 0,
+      "truncated": false,
+      "markdown": "channels/news.md",
+      "folder": "files/news"
+    },
+    {
+      "server": {
+        "id": "461541385204400138",
+        "name": "VUT FIT"
+      },
+      "channel": {
+        "id": "210",
+        "name": "questions"
+      },
+      "messages": 0,
+      "threads": 2,
+      "thread_messages": 3,
+      "files": 1,
+      "truncated": false,
+      "markdown": "channels/questions.md",
+      "folder": "files/questions"
+    }
+  ],
+  "attachments": [
+    {
+      "id": "800000000000000001",
+      "message_id": "1562389984051200000",
+      "channel_id": "200",
+      "filename": "assignment.pdf",
+      "size": 232,
+      "status": "downloaded",
+      "path": "files/project-help/800000000000000001_assignment.pdf",
+      "reason": null
+    },
+    {
+      "id": "800000000000000002",
+      "message_id": "1562389984051200000",
+      "channel_id": "200",
+      "filename": "chart (1).png",
+      "size": 232,
+      "status": "downloaded",
+      "path": "files/project-help/800000000000000002_chart (1).png",
+      "reason": null
+    },
+    {
+      "id": "800000000000000003",
+      "message_id": "1562737272422400000",
+      "channel_id": "200",
+      "filename": "build.log",
+      "size": 232,
+      "status": "downloaded",
+      "path": "files/project-help/800000000000000003_build.log",
+      "reason": null
+    },
+    {
+      "id": "800000000000000004",
+      "message_id": "1565017296076800000",
+      "channel_id": "210",
+      "filename": "CON.txt",
+      "size": 232,
+      "status": "downloaded",
+      "path": "files/questions/800000000000000004__CON.txt",
+      "reason": null
+    }
+  ]
+}

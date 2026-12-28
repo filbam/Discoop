@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 
 from discoop.errors import DiscoopError, ExitCode
-from discoop.snowflake import Window, from_time, parse_when, parse_window, to_time
+from discoop.snowflake import Window, from_time, parse_span, parse_when, parse_window, to_time
 
 CET = timezone(timedelta(hours=1))
 NOW = datetime(2026, 11, 3, 11, 0, tzinfo=UTC)  # 12:00 CET
@@ -104,3 +104,15 @@ def test_bad_windows(from_raw, to_raw, text):
         parse_window(from_raw, to_raw, now=NOW, tz=CET)
     assert e.value.code == ExitCode.BAD_ARGS
     assert text in e.value.message
+
+
+@pytest.mark.parametrize(("raw", "hours"), [("48h", 48), ("3d", 72), (" 2W ", 336)])
+def test_parse_span(raw, hours):
+    assert parse_span(raw, "--overlap") == timedelta(hours=hours)
+
+
+@pytest.mark.parametrize("raw", ["", "3", "0d", "-1d", "3 months", "3m", "2026-11-01", "all", "99999999999w"])
+def test_bad_spans(raw):
+    with pytest.raises(DiscoopError) as e:
+        parse_span(raw, "--overlap")
+    assert e.value.code == ExitCode.BAD_ARGS and f'--overlap "{raw}"' in e.value.message and "3d" in e.value.hint

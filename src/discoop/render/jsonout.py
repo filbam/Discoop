@@ -15,7 +15,9 @@ those of each of its threads in the order of `ChannelMessages.threads`, one list
 
 while `thread` is null for a message posted in the channel itself (it always was null before threads were fetched).
 `tags` are the forum tag names of the post, an empty list outside forums. `has_thread` is true for a message that
-started a thread and says nothing about where the message was posted; the two are independent.
+started a thread and says nothing about where the message was posted; the two are independent. `started_thread` is that
+thread, `{"id": ..., "name": ..., "message_count": 3}` (the count may be null), and null for any other message; exports
+of 1.1.0 and older do not have it.
 
 In the summaries (`channels[]` here and in an export's manifest) `messages` counts the messages posted in the channel
 itself, `files` also those of its threads, and `truncated` is true if the channel or one of its threads is. A channel
@@ -116,6 +118,9 @@ def message(
         "pinned": m.pinned,
         "forwarded": m.forwarded,
         "has_thread": m.thread is not None,
+        "started_thread": None
+        if m.thread is None
+        else {"id": m.thread.id, "name": m.thread.name, "message_count": m.thread.message_count},
     }
 
 

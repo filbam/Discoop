@@ -7,7 +7,7 @@ import shutil
 import sys
 import time
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, tzinfo
 from pathlib import Path
@@ -45,6 +45,7 @@ from discoop.service import (
     Events,
     MessagesOutcome,
     MessagesRequest,
+    check_update_options,
     list_threads,
     run_messages,
 )
@@ -70,6 +71,8 @@ GETTING STARTED
                                    print a channel's messages (default: last 24 h)
   discoop messages -s "VUT FIT" -c isc-public --from 7d --out exports/isc
                                    save them with their files (or --zip FILE)
+  discoop messages --update exports/isc
+                                   later: add the newer messages to that folder
   discoop status                   check that the stored login still works
   Servers and channels accept a name or an ID. Names ignore case,
   diacritics and emoji; a name that fits several items is an error."""
@@ -173,11 +176,29 @@ Exit code 9 means the run finished but a channel was skipped (no
 access, not found) or a file could not be downloaded.
 
 \b
+Continuing an export with --update DIR (a folder made with --out):
+  Fetches only what is newer than the export and merges it into the
+  folder, so one continuous export stays there. The channels, the start
+  and the options come from the export; no -c is needed. Also new
+  messages in old threads and new threads are added, files already
+  saved are not downloaded again, and a renamed channel is recognised.
+  Until the update is complete the folder stays as it was.
+  --overlap SPAN     read the last SPAN (48h, 3d, 2w) of the export again,
+                     to catch edits, reactions and pins of messages it has
+                     already. Messages deleted on Discord since then stay.
+  --max-messages N   default: the limit of the export, at least 5000. If
+                     a channel has more new messages, nothing is changed.
+  --max-file-size, --max-tokens, --safe, --fast, --delay and
+  --progress-json work as usual. --since-last is something else: it gives
+  only the new messages, as a separate export or on the console.
+
+\b
 Examples:
   discoop messages -s "VUT FIT" -c isc-public --from 7d
   discoop messages -c 1286436864789843999 --from 2026-10-01 --to 2026-10-31
   discoop messages -s "VUT FIT" -c "isc-*" --last 20 --format json
   discoop messages -s "VUT FIT" -c isc-public --from 30d --out exports/isc
+  discoop messages --update exports/isc
   discoop messages -c 1286436864789843999 --from all --zip exports/isc.zip
   discoop messages -s "VUT FIT" -c isc-public --fast
 
@@ -865,7 +886,21 @@ def messages(
     since_last: bool = typer.Option(
         False,
         "--since-last",
-        help="Fetch messages newer than the last successful sync.",
+        help="Fetch messages newer than the last successful sync. To continue an export folder use --update.",
+    ),
+    update: str | None = typer.Option(
+        None,
+        "--update",
+        metavar="DIR",
+        help="Add what is new to an existing export folder. Its channels and options are used, -c is not needed.",
+        show_default=False,
+    ),
+    overlap: str | None = typer.Option(
+        None,
+        "--overlap",
+        metavar="SPAN",
+        help="With --update: read the last SPAN (48h, 3d, 2w) of the export again for edits, reactions and pins.",
+        show_default=False,
     ),
     max_tokens: int | None = typer.Option(
         None,
@@ -920,7 +955,7 @@ def messages(
 ) -> None:
     out: Output = ctx.obj
     output_format = _parse_format(output_format)
-    if profile is not None:
+    if profile is not None and update is None:  # an update refuses it below
         saved_profiles = profiles.load()
         if profile not in saved_profiles:
             available = profiles.names()
@@ -952,7 +987,7 @@ def messages(
     else:
         selected_mode = "safe" if safe else ("fast" if fast else (Config.default().get("mode") or "safe"))
 
-    if not channel:
+    if not channel and update is None:
         raise DiscoopError(
             ExitCode.BAD_ARGS,
             "Missing option '--channel' / '-c'.",
@@ -962,7 +997,7 @@ def messages(
     if max_tokens is not None:
         if max_tokens < 1:
             raise DiscoopError(ExitCode.BAD_ARGS, "--max-tokens must be at least 1.")
-        if out_dir is None and zip_file is None:
+        if out_dir is None and zip_file is None and update is None:
             raise DiscoopError(
                 ExitCode.BAD_ARGS,
                 "--max-tokens only works with --out or --zip.",
@@ -980,28 +1015,13 @@ def messages(
 
     effective_delay = delay if delay is not None else Config.default().get("delay")
 
-    if save_profile is not None:
-        profile_data: dict[str, Any] = {
-            "server": server,
-            "channels": list(channel),
-            "from": from_,
-            "to": to,
-            "last": last,
-            "mode": selected_mode,
-        }
-        to_save = {k: v for k, v in profile_data.items() if v is not None}
-        try:
-            profiles.save(save_profile, to_save)
-        except ValueError as e:
-            raise DiscoopError(ExitCode.BAD_ARGS, str(e))
-
     request = MessagesRequest(
-        channels=tuple(channel),
+        channels=tuple(channel or ()),
         server=server,
         from_=from_,
         to=to,
         last=last,
-        max_messages=max_messages,
+        max_messages=max_messages if update is None or _was_given(ctx, "max_messages") else None,
         include_system=include_system,
         mode=selected_mode,
         delay=effective_delay,
@@ -1014,11 +1034,33 @@ def messages(
         threads=threads,
         since_last=since_last,
         max_tokens=max_tokens,
+        update=update,
+        overlap=overlap,
     )
-    try:
-        window = parse_window(from_, to, now=utc_now(), tz=LOCAL_ZONE, whole_history=last is not None)
-    except DiscoopError:
-        window = None
+    profile_options = (("--profile", profile), ("--save-profile", save_profile))
+    check_update_options(request, also=[flag for flag, name in profile_options if name is not None])
+
+    if save_profile is not None:
+        profile_data: dict[str, Any] = {
+            "server": server,
+            "channels": list(channel or ()),
+            "from": from_,
+            "to": to,
+            "last": last,
+            "mode": selected_mode,
+        }
+        to_save = {k: v for k, v in profile_data.items() if v is not None}
+        try:
+            profiles.save(save_profile, to_save)
+        except ValueError as e:
+            raise DiscoopError(ExitCode.BAD_ARGS, str(e))
+
+    window: Window | None = None
+    if update is None:  # the window of an update differs from channel to channel: no estimate of the progress
+        try:
+            window = parse_window(from_, to, now=utc_now(), tz=LOCAL_ZONE, whole_history=last is not None)
+        except DiscoopError:
+            pass
 
     events = _CliEvents(out, tz=LOCAL_ZONE, window=window, last=last, progress_json=progress_json)
     try:
@@ -1040,8 +1082,8 @@ def messages(
     else:
         if print_messages:
             _print_messages(out, outcome.exported.results, outcome.query, output_format)
-        _export_report(out, outcome.exported, summary_on_stdout=not print_messages)
-    if from_ is None and last is None and not since_last and not progress_json:
+        _export_report(out, outcome.exported, summary_on_stdout=not print_messages, updated=outcome.updated)
+    if from_ is None and last is None and not since_last and update is None and not progress_json:
         out.note("Messages from the last 24 hours. For more use --from 7d, --from 2026-10-01 or --from all.")
     if outcome.partial:
         if not progress_json:
@@ -1197,6 +1239,12 @@ def _parse_format(raw: str) -> str:
     return value
 
 
+def _was_given(ctx: typer.Context, name: str) -> bool:
+    """True if the user typed the option, so its value is a wish and not the default."""
+    source = ctx.get_parameter_source(name)
+    return source is not None and source.name == "COMMANDLINE"
+
+
 def _print_messages(out: Output, results: list[ChannelMessages], query: Query, output_format: str) -> None:
     if output_format == "json":
         if out.agent:
@@ -1246,11 +1294,13 @@ def _read_messages_md(exported: export.Exported) -> str:
         return ""
 
 
-def _export_report(out: Output, exported: export.Exported, summary_on_stdout: bool) -> None:
+def _export_report(
+    out: Output, exported: export.Exported, summary_on_stdout: bool, updated: Mapping[str, Any] | None = None
+) -> None:
     """The summary (stdout, or a stderr note when --print put the messages there) and warnings about files.
 
     The totals are those of the whole export (its manifest): after a resumed run `exported.results` only has the
-    channels fetched by that run.
+    channels fetched by that run. `updated` tells what an update (`--update`) added to it.
     """
     jobs = exported.jobs
     counts = {status: exported.count(status) for status in (DOWNLOADED, PRESENT, FAILED, SKIPPED)}
@@ -1274,9 +1324,16 @@ def _export_report(out: Output, exported: export.Exported, summary_on_stdout: bo
             "skipped": counts[SKIPPED],
             "truncated": "yes" if truncated else "no",
         }
+        if updated is not None:
+            summary["new_messages"] = updated["new_messages"]
+            summary["replaced_messages"] = updated["replaced_messages"]
+            summary["updated_from"] = updated["from"]
+            summary["updated_to"] = updated["to"]
         if channels_skipped:  # "skipped" above counts files
             summary["channels_skipped"] = channels_skipped
         out.fields(summary, title="Export")
+        if updated is not None and not updated["new_messages"]:
+            out.note("No new messages: the export only reaches further now.")
     else:
         skipped_text = f", {channels_skipped} channels skipped" if channels_skipped else ""
         out.note(
@@ -1303,6 +1360,8 @@ def _partial_advice(outcome: MessagesOutcome) -> str:
     parts = []
     if outcome.skipped:
         parts.append(f"{len(outcome.skipped)} {'channel' if len(outcome.skipped) == 1 else 'channels'} skipped")
+    if outcome.kept:
+        parts.append(f"{len(outcome.kept)} {'channel' if len(outcome.kept) == 1 else 'channels'} not updated")
     if outcome.thread_problems:
         parts.append(
             f"{outcome.thread_problems} {'thread problem' if outcome.thread_problems == 1 else 'thread problems'}"
@@ -1310,6 +1369,9 @@ def _partial_advice(outcome: MessagesOutcome) -> str:
     failed = outcome.exported.count(FAILED) if outcome.exported is not None else 0
     if failed:
         parts.append(f"{failed} {'file' if failed == 1 else 'files'} not downloaded")
+    if not parts and outcome.exported is not None:  # noticed by the interrupted run that this one continued
+        incomplete = len(outcome.exported.incomplete)
+        parts.append(f"{incomplete} {'channel' if incomplete == 1 else 'channels'} not read whole")
     advice = "Run the same command again to try them again"
     advice += "; files already saved are not downloaded again." if outcome.exported is not None else "."
     return f"Partial result (exit code {int(ExitCode.PARTIAL)}): {', '.join(parts)}. {advice}"

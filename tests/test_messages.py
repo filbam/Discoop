@@ -199,6 +199,7 @@ def test_json(capsys, discord):
     assert set(answer) == {
         "id", "type", "server", "channel", "thread", "time", "edited", "author", "text", "reply_to",
         "attachments", "links", "reactions", "stickers", "pinned", "forwarded", "has_thread",
+        "started_thread",
     }
     assert answer["time"] == "2026-11-03T10:00:00+01:00"
     assert answer["edited"] == "2026-11-03T10:05:00+01:00"
@@ -213,6 +214,7 @@ def test_json(capsys, discord):
     ]
     assert answer["reactions"] == [{"emoji": "✅", "count": 3, "super": 0}, {"emoji": ":peepolove:", "count": 1, "super": 0}]
     assert announcement["has_thread"] is True and announcement["pinned"] is True
+    assert set(announcement["started_thread"]) == {"id", "name", "message_count"} and answer["started_thread"] is None
     assert announcement["links"][0]["description"] == "Project 1\nSubmission: 2026-11-06 23:59"
     assert orphan["reply_to"] == {"id": "1", "author": None, "text": None}
     # Unlike `text`, JSON keeps the URL of an embed that the message text already has.

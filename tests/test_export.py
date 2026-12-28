@@ -169,7 +169,7 @@ def test_out_folder(capsys, env):
     assert manifest["created"] == "2026-11-03T12:00:00+01:00"
     assert manifest["query"] == {
         "from": "2026-11-02T12:00:00+01:00", "to": "2026-11-03T12:00:00+01:00", "last": None, "max_messages": 5000,
-        "include_system": False, "mode": "safe", "files": True, "max_file_size": 50 * 1024 * 1024,
+        "include_system": False, "mode": "safe", "files": True, "max_file_size": 50 * 1024 * 1024, "max_tokens": None,
     }
     assert manifest["counts"] == {
         "channels": 2, "messages": 4, "files": 4, "downloaded": 4, "present": 0, "failed": 0, "skipped": 0
@@ -177,6 +177,7 @@ def test_out_folder(capsys, env):
     assert manifest["channels"][1] == {
         "server": {"id": FIT, "name": "VUT FIT"}, "channel": {"id": "202", "name": "2bit-terminy"}, "messages": 1,
         "files": 1, "truncated": False, "markdown": "channels/2bit-terminy.md", "folder": "files/2bit-terminy",
+        "read_to": "2026-11-03T12:00:00+01:00",
     }
     assert manifest["attachments"][0] == {
         "id": PDF, "message_id": jsonl[0]["id"], "channel_id": "200", "filename": "assignment.pdf", "size": 232,

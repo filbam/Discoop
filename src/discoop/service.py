@@ -6,14 +6,15 @@ import contextlib
 import shlex
 import shutil
 import zipfile
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from discoop import export, syncstate, tokens
+from discoop import existing_export, export, syncstate, tokens
 from discoop.api import DiscordAPI
 from discoop.attachments import FAILED, Progress as DownloadProgress, cdn_client
 from discoop.config import Config
@@ -24,7 +25,7 @@ from discoop.normalize import Normalizer, known_users
 from discoop.render import Query
 from discoop.resolve import is_pattern
 from discoop.scrape import fetch_messages
-from discoop.snowflake import DEFAULT_SPAN, Window, from_time, parse_window, to_local, to_time, utc_now
+from discoop.snowflake import DEFAULT_SPAN, Window, from_time, parse_span, parse_window, to_local, to_time, utc_now
 from discoop.threads import FetchedThreads, is_thread_container
 
 DEFAULT_MAX_MESSAGES = 5000
@@ -44,7 +45,7 @@ class MessagesRequest:
     from_: str | None = None
     to: str | None = None
     last: int | None = None
-    max_messages: int = 5000
+    max_messages: int | None = None  # None: not given, DEFAULT_MAX_MESSAGES (an update: see `_update_request`)
     include_system: bool = False
     mode: str = "safe"
     delay: float | None = None
@@ -57,10 +58,16 @@ class MessagesRequest:
     threads: bool = True
     since_last: bool = False
     max_tokens: int | None = None
+    update: str | None = None  # the folder of an export to continue in place; it brings the channels and most options
+    overlap: str | None = None  # with `update`: how much of the export to read again, e.g. 3d
 
     def to_argv(self) -> list[str]:
         """Return equivalent CLI arguments starting with 'messages'."""
         argv = ["messages"]
+        if self.update is not None:
+            argv.extend(["--update", self.update])
+        if self.overlap is not None:
+            argv.extend(["--overlap", self.overlap])
         if self.server:
             argv.extend(["-s", self.server])
         for ch in self.channels:
@@ -71,7 +78,7 @@ class MessagesRequest:
             argv.extend(["--to", self.to])
         if self.last is not None:
             argv.extend(["--last", str(self.last)])
-        if self.max_messages != 5000:
+        if self.max_messages is not None and (self.max_messages != DEFAULT_MAX_MESSAGES or self.update is not None):
             argv.extend(["--max-messages", str(self.max_messages)])
         if self.include_system:
             argv.append("--include-system")
@@ -158,12 +165,26 @@ class MessagesOutcome:
     thread_problems: int = 0
     unchanged: int = 0
     tokens_estimate: int | None = None
+    kept: list[DiscoopError] = field(default_factory=list)  # an update: why channels of the export were not updated
 
     @property
     def partial(self) -> bool:
-        """True if something asked for is missing: a channel was skipped (no access, not found) or a file failed.
-        Files left out on purpose (`--max-file-size`, `--no-files`) do not count. The CLI exits with `ExitCode.PARTIAL`."""
-        return bool(self.skipped) or bool(self.thread_problems) or (self.exported is not None and self.exported.partial)
+        """True if something asked for is missing: a channel was skipped (no access, not found) or could not be
+        updated, or a file failed. Files left out on purpose (`--max-file-size`, `--no-files`) do not count. The CLI
+        exits with `ExitCode.PARTIAL`."""
+        return bool(
+            self.skipped
+            or self.kept
+            or self.thread_problems
+            or (self.exported is not None and self.exported.partial)
+        )
+
+    @property
+    def updated(self) -> Mapping[str, Any] | None:
+        """What an update did, the last entry of `updates` in the manifest: `from`, `to`, `new_messages`,
+        `replaced_messages`. None for any other run."""
+        updates = self.exported.manifest.get("updates") if self.exported is not None else None
+        return updates[-1] if updates else None
 
     @property
     def channel_count(self) -> int:
@@ -298,6 +319,44 @@ def resolve_targets(
     return list(targets.values())
 
 
+def _update_targets(
+    directory: Directory, base: _Existing
+) -> tuple[list[tuple[Server, Channel]], dict[str, DiscoopError]]:
+    """The channels of an export as Discord has them now, found by ID (one may have been renamed), in the order of the
+    export, and by channel ID why some of them cannot be read: deleted, or no access to them or to the server."""
+    listed: dict[str, tuple[Server, Channel]] = {}
+    closed: dict[str, DiscoopError] = {}  # servers whose channels cannot be listed
+    for server_id in base.servers:
+        try:
+            server = directory.server(server_id)
+            listed |= {channel.id: (server, channel) for channel in directory.channels(server, refresh=True)}
+        except DiscoopError as e:
+            if e.code not in _UNREADABLE:
+                raise
+            closed[server_id] = e
+    targets: list[tuple[Server, Channel]] = []
+    gone: dict[str, DiscoopError] = {}
+    for channel_id in base.targets:
+        found = listed.get(channel_id)
+        saved = base.channels.get(channel_id)
+        error = closed.get(saved.result.server.id) if saved is not None else None
+        if found is None and error is None:
+            try:  # not in the list: a thread that was exported by its ID, or a channel that is gone
+                channel = directory.channel_by_id(channel_id)
+                found = directory.server(channel.server_id), channel
+            except DiscoopError as e:
+                if e.code not in _UNREADABLE:
+                    raise
+                error = e
+        if found is None:
+            assert error is not None
+            gone[channel_id] = error
+            unknown = Server("", ""), Channel(channel_id, "", "", 0)
+            found = unknown if saved is None else (saved.result.server, saved.result.channel)
+        targets.append(found)
+    return targets, gone
+
+
 def _no_newer_message(target: Channel, channel_sync: syncstate.ChannelSync | None) -> bool:
     """True if Discord's `last_message_id` of the channel is not newer than the saved one (so nothing was posted in the
     channel itself since the last sync). False if there is no state or the channel has no `last_message_id`."""
@@ -386,25 +445,44 @@ def validate_export_target(
         return None
     if max_file_size is not None and max_file_size < 0:
         raise DiscoopError(ExitCode.BAD_ARGS, "--max-file-size cannot be negative.", "Use 0 for no limit.")
-    path = Path(raw).expanduser()
-    base = export_dir if export_dir is not None else Config.default().get("export-dir")
-    if not path.is_absolute() and base:
-        path = Path(base) / path
-    path = path.resolve()
+    path = _export_path(raw, export_dir)
     as_zip = zip_file is not None
     export.check_target(path, as_zip)
     return path, as_zip
 
 
-def _query_for(request: MessagesRequest, now: datetime, tz: tzinfo | None) -> tuple[Window, int, Query]:
-    """The window, the number of messages to fetch per channel and the query of a request, with `now` as "now"."""
+def _export_path(raw: str, export_dir: str | None) -> Path:
+    """The path of an export as the user gave it: a relative one goes to the `export-dir` setting when it is set."""
+    path = Path(raw).expanduser()
+    base = export_dir if export_dir is not None else Config.default().get("export-dir")
+    if not path.is_absolute() and base:
+        path = Path(base) / path
+    return path.resolve()
+
+
+_Existing = existing_export.ExistingExport
+
+
+def _query_for(
+    request: MessagesRequest, now: datetime, tz: tzinfo | None, base: _Existing | None = None
+) -> tuple[Window, int, Query]:
+    """The window, the number of messages to fetch per channel and the query of a request, with `now` as "now".
+
+    For an update (`base`) they are those of the whole merged export: from its start until now. Its `max_messages`
+    stays the one it was made with, as it explains what was cut short then; the limit is that of this run.
+    """
+    limit = DEFAULT_MAX_MESSAGES if request.max_messages is None else request.max_messages
+    if base is not None:
+        window = Window(base.start, max(now, base.end))  # `max`: a clock set back must not shorten the export
+        return window, limit, Query(window, None, base.max_messages, base.include_system, mode=request.mode)
     window = parse_window(request.from_, request.to, now=now, tz=tz, whole_history=request.last is not None)
-    limit = request.max_messages if request.last is None else min(request.last, request.max_messages)
-    query = Query(window, request.last, request.max_messages, request.include_system, mode=request.mode)
-    return window, limit, query
+    query = Query(window, request.last, limit, request.include_system, mode=request.mode)
+    return window, limit if request.last is None else min(request.last, limit), query
 
 
-def _export_options(request: MessagesRequest) -> export.Options:
+def _export_options(request: MessagesRequest, base: _Existing | None = None) -> export.Options:
+    if base is not None and request.max_file_size is None:
+        return export.Options(files=base.files, max_file_size=base.max_file_size, threads=base.threads)
     limit_mb = DEFAULT_MAX_FILE_SIZE_MB if request.max_file_size is None else request.max_file_size
     return export.Options(
         files=not request.no_files,
@@ -421,6 +499,8 @@ def _find_resume(
     options: export.Options,
     now: datetime,
     tz: tzinfo | None,
+    base: _Existing | None = None,
+    update: export.Update | None = None,
 ) -> tuple[export.Resume, datetime, tuple[Window, int, Query]] | None:
     """The unfinished export in `path` that this request continues, with the "now" its window was made with.
 
@@ -432,10 +512,10 @@ def _find_resume(
         return None
     for at in dict.fromkeys((unfinished.created, now)):
         try:
-            planned = _query_for(request, at, tz)
+            planned = _query_for(request, at, tz, base)
         except DiscoopError:
             continue
-        resume = export.find_unfinished(path, export.request_fingerprint(channels, planned[2], options, tz))
+        resume = export.find_unfinished(path, export.request_fingerprint(channels, planned[2], options, tz, update))
         if resume is not None:
             return resume, at, planned
     return None
@@ -453,8 +533,9 @@ def _check_request(request: MessagesRequest) -> None:
         raise DiscoopError(ExitCode.BAD_ARGS, "--delay cannot be negative.", "Use seconds, e.g. 1 or 0.5.")
     if request.last is not None and request.last < 1:
         raise DiscoopError(ExitCode.BAD_ARGS, "--last must be at least 1.")
-    if request.max_messages < 1:
+    if request.max_messages is not None and request.max_messages < 1:
         raise DiscoopError(ExitCode.BAD_ARGS, "--max-messages must be at least 1.")
+    check_update_options(request)
     if request.since_last and (request.from_ is not None or request.to is not None or request.last is not None):
         raise DiscoopError(
             ExitCode.BAD_ARGS,
@@ -464,12 +545,93 @@ def _check_request(request: MessagesRequest) -> None:
     if request.max_tokens is not None:
         if request.max_tokens < 1:
             raise DiscoopError(ExitCode.BAD_ARGS, "--max-tokens must be at least 1.")
-        if request.out_dir is None and request.zip_file is None:
+        if request.out_dir is None and request.zip_file is None and request.update is None:
             raise DiscoopError(
                 ExitCode.BAD_ARGS,
                 "--max-tokens only works with --out or --zip.",
                 "Export with --out DIR or --zip FILE, which gets the parts/ too.",
             )
+
+
+def check_update_options(request: MessagesRequest, also: Sequence[str] = ()) -> None:
+    """Refuse options an update (`--update`) takes from the export itself, and `--overlap` without one.
+
+    `also` names further ones that were given and are not in the request (`--profile` in the CLI).
+    """
+    if request.update is None:
+        if request.overlap is not None:
+            raise DiscoopError(
+                ExitCode.BAD_ARGS,
+                "--overlap only works with --update.",
+                "discoop messages --update DIR --overlap 3d reads the last 3 days of the export again.",
+            )
+        return
+    given = (
+        ("-c", bool(request.channels)),
+        ("-s", request.server is not None),
+        ("--from", request.from_ is not None),
+        ("--to", request.to is not None),
+        ("--last", request.last is not None),
+        ("--since-last", request.since_last),
+        ("--out", request.out_dir is not None),
+        ("--zip", request.zip_file is not None),
+        ("--print", request.print_messages),
+    )
+    flags = [flag for flag, used in given if used] + list(also)
+    if flags:
+        raise DiscoopError(
+            ExitCode.BAD_ARGS,
+            f"--update cannot be combined with {', '.join(flags)}.",
+            "The channels, the start and the options come from the export itself: discoop messages --update DIR.",
+        )
+    if request.max_file_size is not None and request.max_file_size < 0:
+        raise DiscoopError(ExitCode.BAD_ARGS, "--max-file-size cannot be negative.", "Use 0 for no limit.")
+    if request.overlap is not None:
+        parse_span(request.overlap, "--overlap")
+
+
+def _update_request(request: MessagesRequest, base: _Existing) -> MessagesRequest:
+    """The request of an update with what the export was made with filled in.
+
+    The limit of messages protects against a run that never ends, it is no wish to have only that many: without
+    `--max-messages` it is the one of the export, but at least the default.
+    """
+    differs = (
+        ("--no-threads", not request.threads and base.threads),
+        ("--no-files", request.no_files and base.files),
+        ("--include-system", request.include_system and not base.include_system),
+    )
+    flags = [flag for flag, different in differs if different]
+    if flags:
+        raise DiscoopError(
+            ExitCode.BAD_ARGS,
+            f"{base.path} was made without {', '.join(flags)}, and an update cannot change that.",
+            f"Leave {', '.join(flags)} out, or export again to a new folder.",
+        )
+    limit = request.max_messages
+    return replace(
+        request,
+        channels=base.targets,
+        threads=base.threads,
+        no_files=not base.files,
+        include_system=base.include_system,
+        max_messages=max(base.max_messages or 0, DEFAULT_MAX_MESSAGES) if limit is None else limit,
+        max_tokens=base.max_tokens if request.max_tokens is None else request.max_tokens,
+    )
+
+
+def _refuse_since_last_into_an_export(request: MessagesRequest, export_to: tuple[Path, bool] | None) -> None:
+    """`--since-last` gives only what is new, so an export in the target would be replaced by that and lose the rest."""
+    if not request.since_last or export_to is None or not existing_export.holds_export(*export_to):
+        return
+    path, as_zip = export_to
+    raise DiscoopError(
+        ExitCode.BAD_ARGS,
+        f"{path} already holds an export, and --since-last would replace it with only the new messages.",
+        "Give a new --zip file (only a folder export can be updated in place, with --update)."
+        if as_zip
+        else f'To add the new messages to it: discoop messages --update "{path}". Or give --out a new folder.',
+    )
 
 
 def _refuse_forum_without_threads(request: MessagesRequest, targets: Sequence[tuple[Server, Channel]]) -> None:
@@ -525,6 +687,16 @@ class _Threads:
 
     results: list[ChannelMessages] = field(default_factory=list)
     problem: bool = False  # the list or a thread could not be read, or the list may be incomplete
+    listed: list[Thread] = field(default_factory=list)  # all Discord listed, also those without messages
+
+
+@dataclass
+class _Place:
+    """The messages fetched from a channel or a thread."""
+
+    messages: tuple[Message, ...] = ()
+    truncated: bool = False  # stopped at --max-messages
+    silent: bool = False  # Discord returned no message at all, of any age: there are none, or they may not be read
 
 
 @dataclass
@@ -546,6 +718,11 @@ class _Run:
     export_to: tuple[Path, bool] | None  # the target and whether it is a zip; None: no export
     resume: export.Resume | None  # the unfinished export that is continued
     saved: set[str]  # IDs of the channels it has finished
+    base: _Existing | None = None  # the export that is updated; None: not an update
+    update: export.Update | None = None  # the same for the writer
+    gone: Mapping[str, DiscoopError] = field(default_factory=dict)  # channels of it that Discord does not give any more
+    kept: list[DiscoopError] = field(default_factory=list)  # why channels of it could not be updated
+    waiting: list[existing_export.SavedChannel] = field(default_factory=list)  # those, until they are written
     writer: export.ExportWriter | None = None
     results: list[ChannelMessages] = field(default_factory=list)
     skipped: list[DiscoopError] = field(default_factory=list)
@@ -553,6 +730,7 @@ class _Run:
     thread_problems: int = 0
     unchanged: int = 0
     new_sync_updates: dict[str, syncstate.ChannelSync] = field(default_factory=dict)
+    pointed_to_update: bool = False  # the note about `--update` is given once
 
     @property
     def api(self) -> DiscordAPI:
@@ -582,6 +760,7 @@ class _Run:
             progress=events.downloads,
             max_tokens=request.max_tokens,
             on_warning=events.warning,
+            update=self.update,
         )
         stack.enter_context(writer)
         writer.open(channels, self.resume)
@@ -607,6 +786,10 @@ class _Run:
                 self.events.note(f"#{target.name} is unchanged since last sync: skipping.")
                 self.unchanged += 1
                 continue
+            if target.id in self.gone:
+                self.events.channel_start(index, self.total, server, target)
+                self._cannot_read(self.gone[target.id], target)
+                continue
             if fetching:
                 self.api.between_channels()
             fetching = True
@@ -621,18 +804,36 @@ class _Run:
         own = self._fetch_own(target, channel_sync, window, label, names)
         if own is None:
             return  # skipped (no access, not found)
-        items, truncated = own
-        threads = self._fetch_threads(server, target, names, window, parent_updated)
+        search_window = self._search_window(target, window, parent_updated)
+        threads = self._fetch_threads(server, target, names, window, search_window, parent_updated)
         if threads is None:
             return  # a forum whose threads cannot be read: skipped
-        result = ChannelMessages(server, target, items, truncated, threads=tuple(threads.results))
-        if self.writer is not None and self.export_to is not None:
-            _check_disk_space(self.writer, result, self.export_to[0])
-            self.writer.add_channel(result)  # downloads its files and saves it: a crash keeps it
+        result = ChannelMessages(server, target, own.messages, own.truncated, threads=tuple(threads.results))
+        saved = self._saved(target)
+        silent = self._went_silent(own, saved.result.messages if saved is not None else (), label)
+        problem = threads.problem or silent
+        if self.writer is not None:
+            merged = self._merge(target, result, threads.listed)
+            self._write_waiting()
+            self._write(
+                merged.result,
+                export.Reading(
+                    self._read_to(target, search_window, problem),
+                    incomplete=problem,
+                    new_messages=merged.new,
+                    replaced_messages=merged.replaced,
+                ),
+            )
         self.events.channel_done(result)
         self.results.append(result)
         if self.request.since_last:
             self._advance_sync_state(target, channel_sync, result, threads.problem)
+
+    def _write(self, result: ChannelMessages, reading: export.Reading) -> None:
+        """Download the files of a channel and save it: a crash keeps it."""
+        assert self.writer is not None and self.export_to is not None
+        _check_disk_space(self.writer, result, self.export_to[0])
+        self.writer.add_channel(result, reading)
 
     def _fetch_own(
         self,
@@ -641,30 +842,44 @@ class _Run:
         window: Window,
         label: str,
         names: dict[str, str],
-    ) -> tuple[tuple[Message, ...], bool] | None:
-        """The messages posted in the channel itself and whether they were cut short; None if the channel is skipped.
+    ) -> _Place | None:
+        """The messages posted in the channel itself; None if the channel is skipped.
 
         A forum has none, and neither does a channel `--since-last` sees nothing new in (its threads are still read).
         """
         if target.type in FORUM_TYPES:
-            return (), False
+            return _Place()
         if self.request.since_last and _is_own_unchanged(target, channel_sync, self.request.threads):
             self.events.note(
                 f"#{target.name}: its own messages are unchanged since last sync, fetching only its threads."
             )
-            return (), False
+            return _Place()
+        saved = self._saved(target)
         try:
-            return self._read(target.id, window, label, names)
+            return self._read(target.id, window, label, names, known=saved.result.messages if saved else ())
         except DiscoopError as e:
-            if self.total == 1 or e.code not in _UNREADABLE:
+            if e.code not in _UNREADABLE:
                 raise
-            self._skip(e, target)
+            self._cannot_read(e, target)
             return None
 
-    def _skip(self, error: DiscoopError, channel: Channel) -> None:
+    def _cannot_read(self, error: DiscoopError, channel: Channel) -> None:
+        """Leave a channel out, unless it is the only one: then the run fails with `error`.
+
+        A channel an update has in its export is not left out: what the export has of it is written again as it is.
+        """
+        if self.total == 1:
+            raise error
+        saved = self._saved(channel)
+        if saved is None:
+            self.skipped.append(error)
+            self.skipped_channels.append(channel)
+        else:
+            text = f"#{saved.result.channel.name} was not updated: {error.message} What the export has of it stays."
+            error = DiscoopError(error.code, text, error.hint)
+            self.kept.append(error)
+            self.waiting.append(saved)
         self.events.skipped(error)
-        self.skipped.append(error)
-        self.skipped_channels.append(channel)
 
     def _read(
         self,
@@ -673,12 +888,13 @@ class _Run:
         label: str,
         names: dict[str, str],
         *,
+        known: Sequence[Message] = (),
         quiet_when_empty: bool = False,
-    ) -> tuple[tuple[Message, ...], bool]:
+    ) -> _Place:
         """Fetch and normalize the messages of a channel or thread; tells about a cut-short window.
 
-        Returns the messages and whether `--max-messages` stopped the fetching. `quiet_when_empty`: a place without
-        messages in the window is left out without a word (a thread).
+        `known` are the messages an update has already: their authors give names to mentions. `quiet_when_empty`: a
+        place without messages in the window is left out without a word (a thread).
         """
         request, events = self.request, self.events
         fetched = fetch_messages(
@@ -691,11 +907,19 @@ class _Run:
             on_page=lambda count, oldest_id: events.page(count, oldest_id),
         )
         if quiet_when_empty and not fetched.messages:
-            return (), False
-        truncated = fetched.hit_limit and (request.last is None or request.max_messages < request.last)
+            return _Place(silent=fetched.nothing_before_end)
+        truncated = fetched.hit_limit and (request.last is None or self.max_messages < request.last)
+        if truncated and self.base is not None:
+            raise DiscoopError(
+                ExitCode.ERROR,
+                f"Stopped at --max-messages {self.max_messages} in {label}: more messages are waiting there, and an"
+                f" update must not leave a gap. The export in {self.base.path} was left unchanged.",
+                f"Run the same update with a higher limit, e.g. --max-messages {self.max_messages * 2}: it goes on"
+                " where this one stopped.",
+            )
         if truncated:
             events.warning(
-                f"Stopped at --max-messages {request.max_messages} in {label}: older messages in the window"
+                f"Stopped at --max-messages {self.max_messages} in {label}: older messages in the window"
                 " were not fetched. Raise --max-messages or use a later --from."
             )
         if fetched.nothing_before_end:
@@ -704,8 +928,57 @@ class _Run:
                 f"Discord returned no messages for {label} before {time_label}. Either there are"
                 " none, or you lack the Read Message History permission there."
             )
-        normalizer = Normalizer(names, known_users(fetched.messages), self.tz)
-        return tuple(normalizer.message(m) for m in fetched.messages), truncated
+        users = {m.author.id: m.author.name for m in known} | known_users(fetched.messages)
+        normalizer = Normalizer(names, users, self.tz)
+        messages = tuple(normalizer.message(m) for m in fetched.messages)
+        return _Place(messages, truncated, silent=fetched.nothing_before_end)
+
+    @property
+    def max_messages(self) -> int:
+        """`--max-messages` of this run (`limit` may be less, with `--last`)."""
+        return DEFAULT_MAX_MESSAGES if self.request.max_messages is None else self.request.max_messages
+
+    # -- the export that is updated
+
+    def _saved(self, channel: Channel) -> existing_export.SavedChannel | None:
+        return self.base.channels.get(channel.id) if self.base is not None else None
+
+    def _merge(self, target: Channel, result: ChannelMessages, listed: Sequence[Thread]) -> existing_export.Merged:
+        """What is written for a channel: what was fetched, in an update together with what the export has."""
+        saved = self._saved(target)
+        if saved is None:
+            return existing_export.Merged(result, result.total_messages, 0)
+        return existing_export.merge(saved, result, listed)
+
+    def _went_silent(self, place: _Place, saved: Sequence[Message], label: str) -> bool:
+        """True if the export has messages of a channel or a thread (`saved`), but Discord does not return a single one
+        of any age. That is how it answers without the Read Message History permission, so it cannot count as read."""
+        if not place.silent or not saved:
+            return False
+        self.events.warning(
+            f"Discord returned no messages at all for {label}, though the export has {len(saved)}: either they were"
+            " all deleted, or you lost the Read Message History permission there. What the export has of it stays."
+        )
+        return True
+
+    def _read_to(self, target: Channel, search_window: Window, problem: bool) -> datetime | None:
+        """Up to when the channel and its threads are complete now, for the next update.
+
+        If something could not be read that is no further than before, so the next update looks for it again. In a
+        channel read for the first time nothing is certain then: the start of what was looked through.
+        """
+        saved = self._saved(target)
+        if problem:
+            return search_window.start if saved is None else saved.read_to
+        reached = min(self.window.end, self.created)  # `--to` may be later than now
+        return reached if saved is None or saved.read_to is None else max(reached, saved.read_to)
+
+    def _write_waiting(self) -> None:
+        """Write the channels that could not be updated as the export has them. They wait until a channel after them
+        is read (or the run ends), so a run that can read nothing leaves nothing behind."""
+        for saved in self.waiting:
+            self._write(saved.result, export.Reading(saved.read_to, incomplete=True))
+        self.waiting.clear()
 
     # -- the windows
 
@@ -715,8 +988,11 @@ class _Run:
         """The window of a channel, and when its sync state was updated (None without one, or without `--since-last`).
 
         `--since-last`: the messages with an ID above the saved one (the boundary is exclusive), up to now; a channel
-        without state gets the default window.
+        without state gets the default window. An update: those after the last one in the export.
         """
+        saved = self._saved(target)
+        if saved is not None:
+            return self._window_after(saved.result.messages, saved), None
         if not self.request.since_last:
             return self.window, None
         if channel_sync is not None:
@@ -724,18 +1000,37 @@ class _Run:
             window = Window(to_time(saved_id), self.now, min_id=saved_id + 1)
             return window, datetime.fromisoformat(channel_sync.updated)
         self.events.note(f"No previous sync state for #{target.name}: fetching the last 24 hours.")
+        if not self.pointed_to_update:
+            self.pointed_to_update = True
+            self.events.note(
+                "An existing export folder needs no sync state: discoop messages --update DIR continues it."
+            )
         return Window(self.now - DEFAULT_SPAN, self.now), None
 
-    def _search_window(self, channel_window: Window, parent_updated: datetime | None) -> Window:
+    def _window_after(self, messages: Sequence[Message], saved: existing_export.SavedChannel) -> Window:
+        overlap = self.update.overlap if self.update is not None else None
+        return existing_export.window_after(messages, saved.read_to, self.window, overlap)
+
+    def _search_window(self, target: Channel, channel_window: Window, parent_updated: datetime | None) -> Window:
         """The window in which the threads of a channel are looked for: active in it (`--since-last`: since the
-        channel's sync state was updated)."""
+        channel's sync state was updated; an update: since the channel was read)."""
+        saved = self._saved(target)
+        if saved is not None and self.update is not None:
+            return existing_export.search_window(saved.read_to, self.window, self.update.overlap)
         if not self.request.since_last:
             return channel_window
         return Window(parent_updated if parent_updated is not None else channel_window.start, self.now)
 
-    def _thread_window(self, thread: Thread, channel_window: Window, parent_updated: datetime | None) -> Window:
+    def _thread_window(
+        self, target: Channel, thread: Thread, channel_window: Window, parent_updated: datetime | None
+    ) -> Window:
         """The window of a thread's messages: that of the channel; `--since-last`: after the thread's own saved ID,
-        else since the channel's sync state was updated, else the default window."""
+        else since the channel's sync state was updated, else the default window; an update: after the last message the
+        export has of the thread, else the whole window of the export."""
+        saved = self._saved(target)
+        if saved is not None:
+            known = saved.thread(thread.id)
+            return self._window_after(known.messages if known is not None else (), saved)
         if not self.request.since_last:
             return channel_window
         thread_sync = self.account_sync.get(thread.id)
@@ -754,6 +1049,7 @@ class _Run:
         target: Channel,
         names: dict[str, str],
         channel_window: Window,
+        search_window: Window,
         parent_updated: datetime | None,
     ) -> _Threads | None:
         """The threads of a channel that has some, oldest first; None if the channel (a forum) is skipped.
@@ -764,22 +1060,18 @@ class _Run:
         if not (self.request.threads and is_thread_container(target.type)):
             return _Threads()
         try:
-            listed = self.directory.threads(
-                target, self._search_window(channel_window, parent_updated), refresh=True
-            )
+            listed = self.directory.threads(target, search_window, refresh=True)
         except DiscoopError as e:
-            if target.type in FORUM_TYPES:
-                if self.total == 1 or e.code not in _UNREADABLE:
-                    raise
-                self._skip(e, target)
-                return None
             if e.code not in _UNREADABLE:
                 raise
+            if target.type in FORUM_TYPES:
+                self._cannot_read(e, target)
+                return None
             self.events.warning(f"Could not list threads of #{target.name}: {e.message}")
             self.thread_problems += 1
             return _Threads(problem=True)
 
-        found = _Threads()
+        found = _Threads(listed=listed.threads)
         if listed.problem:
             found.problem = True
             self.events.warning(f"Thread list of #{target.name} may be incomplete: {listed.problem}.")
@@ -788,9 +1080,12 @@ class _Run:
         for number, thread in enumerate(ordered, 1):
             self.events.thread(number, len(ordered), target, thread)
             label = f'thread "{thread.name}" ({thread.id}) in #{target.name}'
-            window = self._thread_window(thread, channel_window, parent_updated)
+            window = self._thread_window(target, thread, channel_window, parent_updated)
+            saved = self._saved(target)
+            nested = saved.thread(thread.id) if saved is not None else None
+            known = nested.messages if nested is not None else ()
             try:
-                items, truncated = self._read(thread.id, window, label, names, quiet_when_empty=True)
+                place = self._read(thread.id, window, label, names, known=known, quiet_when_empty=True)
             except DiscoopError as e:
                 found.problem = True
                 if e.code not in _UNREADABLE:
@@ -798,9 +1093,14 @@ class _Run:
                 self.events.warning(f"Could not read {label}: {e.message}")
                 self.thread_problems += 1
                 continue
-            if items:  # a thread without messages in the window is left out
+            if self._went_silent(place, known, label):
+                found.problem = True
+                self.thread_problems += 1
+            if place.messages:  # a thread without messages in the window is left out
                 found.results.append(
-                    ChannelMessages(server, thread.as_channel(server.id), items, truncated, thread=thread)
+                    ChannelMessages(
+                        server, thread.as_channel(server.id), place.messages, place.truncated, thread=thread
+                    )
                 )
         return found
 
@@ -813,10 +1113,13 @@ class _Run:
         skipped channels are recorded only now, so a run that read nothing leaves no staging folder behind and a
         channel skipped before a crash is simply tried again by the next run.
         """
-        if not self.results and not self.saved and not self.unchanged and self.skipped:
-            raise DiscoopError(self.skipped[0].code, "None of the channels could be read.", self.skipped[0].hint)
+        errors = [*self.kept, *self.skipped]
+        if not self.results and not self.saved and not self.unchanged and errors:
+            untouched = " The export was left unchanged." if self.base is not None else ""
+            raise DiscoopError(errors[0].code, f"None of the channels could be read.{untouched}", errors[0].hint)
         exported = None
         if self.writer is not None:
+            self._write_waiting()
             for channel, error in zip(self.skipped_channels, self.skipped):
                 self.writer.add_skipped(channel, export.skip_reason(error.code))
             exported = self.writer.close(complete=True)
@@ -881,20 +1184,37 @@ def run_messages(
 
     A channel that cannot be read (no access, not found) is skipped unless it is the only one; that makes the outcome
     `partial`, as does a file that could not be downloaded.
+
+    `request.update` continues an existing export folder in place (`existing_export`): its channels and options are
+    taken from the export, only what is newer is fetched, and the merged channels go the same way as any export. So
+    the folder stays as it was until the last channel is done. A channel that cannot be read then keeps what the export
+    has of it.
     """
     events = events or Events()
     _check_request(request)
-    export_to = validate_export_target(
-        request.out_dir,
-        request.zip_file,
-        request.print_messages,
-        request.no_files,
-        request.max_file_size,
-        export_dir=export_dir,
-    )
+    base: _Existing | None = None
+    update: export.Update | None = None
+    if request.update is not None:
+        path = _export_path(request.update, export_dir)
+        base = existing_export.read(path, tz=tz, on_warning=events.warning)
+        request = _update_request(request, base)
+        update = base.update(parse_span(request.overlap, "--overlap") if request.overlap is not None else None)
+        export.check_target(path, False)
+        export_to: tuple[Path, bool] | None = (path, False)
+        _tell_about_update(events, request, base, tz)
+    else:
+        export_to = validate_export_target(
+            request.out_dir,
+            request.zip_file,
+            request.print_messages,
+            request.no_files,
+            request.max_file_size,
+            export_dir=export_dir,
+        )
+        _refuse_since_last_into_an_export(request, export_to)
 
     current_now = now if now is not None else utc_now()
-    window, limit, query = _query_for(request, current_now, tz)
+    window, limit, query = _query_for(request, current_now, tz, base)
 
     user_id: str | None = None
     account_sync: dict[str, syncstate.ChannelSync] = {}
@@ -903,14 +1223,18 @@ def run_messages(
         user_id = str(me["id"])
         account_sync = syncstate.load_account_channels(user_id, on_warning=events.warning)
 
-    targets = resolve_targets(
-        directory,
-        request.server,
-        request.channels,
-        default_server=default_server,
-        refresh=request.since_last,
-    )
-    _refuse_forum_without_threads(request, targets)
+    gone: dict[str, DiscoopError] = {}
+    if base is not None:
+        targets, gone = _update_targets(directory, base)
+    else:
+        targets = resolve_targets(
+            directory,
+            request.server,
+            request.channels,
+            default_server=default_server,
+            refresh=request.since_last,
+        )
+        _refuse_forum_without_threads(request, targets)
     channels = [
         channel
         for _, channel in targets
@@ -918,13 +1242,19 @@ def run_messages(
     ]
     total = len(targets)
 
-    options = _export_options(request)
+    options = _export_options(request, base)
     created = current_now  # the "now" of the window; a continued export keeps the one of its first run
     resume: export.Resume | None = None
     if export_to is not None:
-        found = _find_resume(export_to[0], channels, request, options, current_now, tz)
+        found = _find_resume(export_to[0], channels, request, options, current_now, tz, base, update)
         if found is not None:
             resume, created, (window, limit, query) = found
+        if base is None:
+            loss = existing_export.what_would_be_lost(
+                *export_to, channels, window, last=request.last, threads=request.threads, tz=tz
+            )
+            if loss is not None:
+                events.warning(loss)
     saved = {channel.id for channel in channels if resume is not None and channel.id in resume.done}
     if saved and request.print_messages:
         assert resume is not None
@@ -946,6 +1276,9 @@ def run_messages(
         export_to,
         resume,
         saved,
+        base,
+        update,
+        gone,
     )
     exported: export.Exported | None = None
     try:
@@ -976,7 +1309,20 @@ def run_messages(
         thread_problems=run.thread_problems,
         unchanged=run.unchanged,
         tokens_estimate=_estimate_tokens(exported),
+        kept=run.kept,
     )
+
+
+def _tell_about_update(events: Events, request: MessagesRequest, base: _Existing, tz: tzinfo | None) -> None:
+    until = to_local(base.end, tz).strftime("%Y-%m-%d %H:%M")
+    events.note(f"Updating {base.path}: {len(base.targets)} channels, {base.message_count} messages until {until}.")
+    if not base.threads:
+        events.note("The export was made with --no-threads, so threads are left out of the update too.")
+    if base.max_tokens_guessed and request.max_tokens == base.max_tokens:
+        events.note(
+            f"The export does not say how large its parts/ may be: they are split at {base.max_tokens} estimated"
+            " tokens now, the size of the largest one. Give --max-tokens for another size."
+        )
 
 
 def _announce_interruption(events: Events, writer: export.ExportWriter, total: int) -> None:

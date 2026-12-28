@@ -1,3 +1,5 @@
+import os
+
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
@@ -35,3 +37,18 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("DISCOOP_NO_UPDATE_NOTIFIER", "1")
     yield memory
     keyring.set_keyring(previous)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    """A fake Discord that goes on living between two runs (`fake_world.World`).
+
+    Its tests make hundreds of small exports. Waiting for the disk after each file is not what they are about, and it
+    held up the tests of the TUI running next to them, some of which measure time.
+    """
+    from fake_world import World
+
+    monkeypatch.setattr(os, "fsync", lambda file: None)
+    world = World()
+    yield world
+    world.close()

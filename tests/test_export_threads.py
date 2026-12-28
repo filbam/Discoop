@@ -172,7 +172,23 @@ def test_the_manifest_counts_the_threads_of_a_channel(tmp_path, lab):
         "messages": 2, "threads": 2, "thread_messages": 5,
         "files": 5,  # the files of the channel and of its threads, as posted (SHARED twice)
         "truncated": False, "markdown": "channels/2bit-general.md", "folder": "files/2bit-general",
+        "own_truncated": False,
+        "thread_list": [
+            {
+                "id": "7001", "name": "notes", "type": 11, "messages": 3, "truncated": False,
+                "created": "2026-11-03T09:00:00+01:00", "last_activity": "2026-11-03T11:00:00+01:00",
+                "archived": False, "locked": False, "message_count": None, "tags": [],
+            },
+            {
+                "id": "7002", "name": "chart", "type": 11, "messages": 2, "truncated": False,
+                "created": "2026-11-03T09:00:00+01:00", "last_activity": "2026-11-03T11:00:00+01:00",
+                "archived": True, "locked": False, "message_count": None, "tags": [],
+            },
+        ],
     }  # fmt: skip
+    assert [(t["name"], t["tags"], t["locked"]) for t in forum["thread_list"]] == [
+        ("How to do the project?", ["Solved"], False), ("Deadline", ["Question"], True),
+    ]  # fmt: skip
     assert (forum["messages"], forum["threads"], forum["thread_messages"], forum["files"]) == (0, 2, 4, 1)
     assert "threads" not in terminy and "thread_messages" not in terminy  # as before threads existed
     assert list(terminy) == ["server", "channel", "messages", "files", "truncated", "markdown", "folder"]
@@ -183,7 +199,9 @@ def test_the_manifest_counts_the_threads_of_a_channel(tmp_path, lab):
         "800000000000000002": "202",
     }
     assert [a["id"] for a in data["attachments"]][:4] == ["800000000000000001", SHARED, FILE_NOTES, FILE_CSV]
-    # no names of threads in the manifest, no entries of their own
+    # the names of threads are in `thread_list` only, there are no entries of their own
+    listed = [channel.pop("thread_list") for channel in data["channels"] if "threads" in channel]
+    assert [len(threads) for threads in listed] == [2, 2]
     text = json.dumps(data, ensure_ascii=False)
     assert "notes" not in text.replace("notes.txt", "") and "How to do the project" not in text and "Deadline" not in text
     assert data["targets"] == ["200", "210", "202"] and len(data["channels"]) == 3

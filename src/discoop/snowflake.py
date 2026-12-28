@@ -93,6 +93,17 @@ def parse_when(raw: str, option: str, *, now: datetime, tz: tzinfo | None = None
     return localize(moment, tz) if moment.tzinfo is None else moment
 
 
+def parse_span(raw: str, option: str) -> timedelta:
+    """A length of time: 48h, 3d or 2w. Never zero."""
+    match = _RELATIVE.match(raw.strip().lower())
+    if match and match.group(2) in _UNITS and int(match.group(1)) > 0:
+        try:
+            return timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})
+        except OverflowError:
+            pass
+    raise DiscoopError(ExitCode.BAD_ARGS, f'Cannot read {option} "{raw}".', "Use hours, days or weeks: 48h, 3d, 2w.")
+
+
 def parse_window(
     from_raw: str | None, to_raw: str | None, *, now: datetime, tz: tzinfo | None = None, whole_history: bool = False
 ) -> Window:

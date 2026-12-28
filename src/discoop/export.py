@@ -26,6 +26,13 @@ A folder can be exported into again: saved files are reused (`present`), new one
 are written anew for this run. A zip has the same content; files from an older zip are reused as well. A folder or
 file that is not an export is never overwritten.
 
+An update of an existing folder (`messages --update`, `Update`) is such an export too: `existing_export` reads what the
+folder holds, the new messages are merged into it channel by channel, and the merged channels are written here. For the
+next update the manifest records what messages.md cannot tell: up to when each channel is known to be complete
+(`channels[].read_to`), its threads (`channels[].thread_list`), whether the channel's own messages were cut short
+(`channels[].own_truncated`, only with threads) and `query.max_tokens`. An updated export also has `first_created` and
+`updates`, one entry per update. Exports of 1.1.0 and older have none of these.
+
 Crash safety (`ExportWriter`)
 -----------------------------
 An export is written channel by channel, never into the target itself. All of it goes to a staging folder next to the
@@ -57,7 +64,7 @@ import time
 import zipfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
 from types import TracebackType
 from typing import Any
@@ -90,6 +97,7 @@ from discoop.attachments import (
 from discoop.errors import DiscoopError, ExitCode
 from discoop.models import Attachment, Channel, ChannelMessages
 from discoop.render import Query, jsonout, text
+from discoop.snowflake import to_local
 from discoop.split import split_markdown
 
 MANIFEST = "manifest.json"
@@ -114,6 +122,30 @@ class Options:
     max_file_size: int | None = None  # bytes; None: no limit
     threads: bool = True  # False: --no-threads; part of the request, so it is part of the resume fingerprint
     since_last: bool = False  # True: --since-last; likewise, a normal run must not continue it (or the reverse)
+
+
+@dataclass(frozen=True)
+class Reading:
+    """What the run that read a channel knows about it besides its messages (see `ExportWriter.add_channel`)."""
+
+    read_to: datetime | None  # the channel and its threads are complete up to then; None: not even from the start
+    incomplete: bool = False  # something of it could not be read now, so the export is partial
+    new_messages: int = 0  # an update: messages the export did not have ...
+    replaced_messages: int = 0  # ... and those it had, read again (`--overlap`)
+
+
+@dataclass(frozen=True)
+class Update:
+    """The export in the target that this one continues (`messages --update`). Part of the resume fingerprint: a normal
+    export must not continue the unfinished update of another one, nor the reverse."""
+
+    base: str  # SHA-256 of the manifest of the export: another update of it or an export into it changes that
+    since: datetime  # up to when the export reached
+    first_created: str  # `created` of the run that began it
+    earlier: tuple[Mapping[str, Any], ...] = ()  # the entries of `updates` it has already
+    folders: Mapping[str, str] = field(default_factory=dict)  # channel ID -> its folder name, also after a rename
+    servers: tuple[str, ...] = ()
+    overlap: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +188,7 @@ class Exported:
     `path` is where the data is: the target after a finished export, else the staging folder (the target itself when
     nothing worth keeping was written). `results` are the channels added by this run, with the paths of their files;
     `jobs` all attachments of the export, also those of channels finished by an earlier run.
+    `incomplete` are the channels of which something could not be read (`Reading.incomplete`), by ID.
     `manifest` has the totals for the whole export.
     """
 
@@ -167,6 +200,7 @@ class Exported:
     skipped: tuple[SkippedChannel, ...] = ()
     manifest: Mapping[str, Any] = field(default_factory=dict, repr=False)
     target: Path | None = None
+    incomplete: tuple[str, ...] = ()
 
     def count(self, status: str) -> int:
         return sum(1 for job in self.jobs if job.status == status)
@@ -174,7 +208,7 @@ class Exported:
     @property
     def partial(self) -> bool:
         """True if something asked for is missing (exit code `ExitCode.PARTIAL`); see `is_partial`."""
-        return is_partial(self.skipped, self.jobs)
+        return is_partial(self.skipped, self.jobs) or bool(self.incomplete)
 
 
 def is_partial(skipped: Iterable[SkippedChannel], jobs: Iterable[FileJob]) -> bool:
@@ -221,21 +255,43 @@ def request_summary(
 
 
 def request_fingerprint(
-    targets: Iterable[Channel], query: Query, options: Options, tz: tzinfo | None = None
+    targets: Iterable[Channel],
+    query: Query,
+    options: Options,
+    tz: tzinfo | None = None,
+    update: Update | None = None,
 ) -> str:
     """A hash of the request, to tell whether an unfinished export belongs to the run that wants to continue it.
 
     It also covers the folder names of the channels, so a channel renamed in between does not get its files into
     another folder than the channels finished before. A relative window ends at "now": continue with
-    `Resume.created` as "now", or the fingerprints differ.
+    `Resume.created` as "now", or the fingerprints differ. For an update it covers the export that is updated.
     """
     channels = list({channel.id: channel for channel in targets}.values())
-    return _digest(request_summary(channels, query, options, tz), channel_folders(channels))
+    return _digest(_request(channels, query, options, tz, update), _folder_names(channels, update), update)
 
 
-def _digest(request: Mapping[str, Any], folders: Mapping[str, str]) -> str:
-    material = json.dumps({"request": request, "folders": folders}, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+def _request(
+    channels: Sequence[Channel], query: Query, options: Options, tz: tzinfo | None, update: Update | None
+) -> dict[str, Any]:
+    """`request_summary`; an update keeps the servers of the export, also of a channel that is not found any more."""
+    summary = request_summary(channels, query, options, tz)
+    if update is not None:
+        summary["servers"] = sorted({*update.servers, *summary["servers"]} - {""})
+    return summary
+
+
+def _folder_names(channels: Sequence[Channel], update: Update | None) -> dict[str, str]:
+    return channel_folders(channels, existing=None if update is None else update.folders)
+
+
+def _digest(request: Mapping[str, Any], folders: Mapping[str, str], update: Update | None = None) -> str:
+    material: dict[str, Any] = {"request": request, "folders": folders}
+    if update is not None:
+        overlap = None if update.overlap is None else int(update.overlap.total_seconds())
+        material["update"] = {"base": update.base, "overlap": overlap}
+    text_form = json.dumps(material, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text_form.encode("utf-8")).hexdigest()
 
 
 # --- staging and resuming ------------------------------------------------------------------------------
@@ -350,6 +406,9 @@ class ExportWriter:
     `max_tokens` makes `close(complete=True)` also write `parts/part-NNN.md` (messages.md in parts of at most that many
     estimated tokens, no message split); `on_warning` is told about a message that is larger than that.
 
+    `update` makes this the update of the export in the target: `add_channel` then gets merged channels, all of the
+    export, and they keep the folder names they have.
+
     Methods raise DiscoopError when they cannot write (ExitCode.ERROR), ValueError for a misuse.
     """
 
@@ -369,6 +428,7 @@ class ExportWriter:
         progress: Progress | None = None,
         max_tokens: int | None = None,
         on_warning: Callable[[str], None] | None = None,
+        update: Update | None = None,
     ) -> None:
         if max_tokens is not None and max_tokens < 1:
             raise ValueError(f"max_tokens must be at least 1, got {max_tokens}")
@@ -378,6 +438,7 @@ class ExportWriter:
         self.staging = staging_path(target)
         self.query = query
         self.options = options
+        self.update = update
         self.tz = tz
         self._api = api
         self._cdn = cdn
@@ -397,6 +458,7 @@ class ExportWriter:
         self._target_ids: list[str] = []
         self._summaries: dict[str, dict[str, Any]] = {}  # channel ID -> its entry in the manifest, in export order
         self._skipped: dict[str, str] = {}
+        self._readings: dict[str, dict[str, Any]] = {}  # channel ID -> its `Reading`, without `read_to`
         self._seen: dict[str, FileJob] = {}
         self._saved: list[ChannelMessages] = []
         self._offsets = {MESSAGES_MD: 0, MESSAGES_JSONL: 0}
@@ -449,10 +511,10 @@ class ExportWriter:
         if self._opened:
             raise RuntimeError("The export is already open.")
         channels = list({channel.id: channel for channel in targets}.values())
-        self._folders = channel_folders(channels)
+        self._folders = _folder_names(channels, self.update)
         self._target_ids = [channel.id for channel in channels]
-        self._request = request_summary(channels, self.query, self.options, self.tz)
-        self._fingerprint = _digest(self._request, self._folders)
+        self._request = _request(channels, self.query, self.options, self.tz, self.update)
+        self._fingerprint = _digest(self._request, self._folders, self.update)
         with self._io():
             if resume is None:
                 self._start()
@@ -471,13 +533,13 @@ class ExportWriter:
                 self._register(result.channel)
             self._fetch(plan(results, self._folders, self._seen))
 
-    def add_channel(self, result: ChannelMessages) -> list[FileJob]:
+    def add_channel(self, result: ChannelMessages, reading: Reading | None = None) -> list[FileJob]:
         """Download the files of a channel, append it to messages.md and messages.jsonl, write channels/<name>.md
         and save the manifest. Returns the jobs of the files first seen in this channel.
 
         A channel that is not one of the targets is accepted and added to them. The threads of the channel are part
         of `result` (`ChannelMessages.threads`): they are downloaded, written and recorded together with it, as one
-        unit, and are never added on their own.
+        unit, and are never added on their own. With `reading` the manifest also tells how far the channel was read.
         """
         self._require_open()
         channel = result.channel
@@ -503,10 +565,21 @@ class ExportWriter:
                 MESSAGES_MD: self._append(MESSAGES_MD, markdown),
                 MESSAGES_JSONL: self._append(MESSAGES_JSONL, lines),
             }
-            self._summaries[channel.id] = jsonout.header([result], self.query, self.tz)["channels"][0] | {
+            summary = jsonout.header([result], self.query, self.tz)["channels"][0] | {
                 "markdown": f"{CHANNELS_DIR}/{folder}.md",
                 "folder": f"{FILES_DIR}/{folder}",
             }
+            if reading is not None:
+                summary["read_to"] = None if reading.read_to is None else jsonout.iso_time(reading.read_to, self.tz)
+                self._readings[channel.id] = {
+                    "incomplete": reading.incomplete,
+                    "new_messages": reading.new_messages,
+                    "replaced_messages": reading.replaced_messages,
+                }
+            if result.threads:
+                summary["own_truncated"] = result.truncated  # `truncated` also covers the threads
+                summary["thread_list"] = [_thread_entry(result, thread, self.tz) for thread in result.threads]
+            self._summaries[channel.id] = summary
             self._saved.append(saved)
             self._commit()
         return [job for job in self._seen.values() if job.channel_id == channel.id]
@@ -618,6 +691,7 @@ class ExportWriter:
             with (self.staging / name).open("r+b") as file:
                 file.truncate(size)
         self._summaries = {item["channel"]["id"]: item for item in data["channels"]}
+        self._readings = dict(data.get("readings") or {})
         for channel_id in data["targets"]:  # channels that turned up while the first run fetched
             if channel_id not in self._folders and channel_id in self._summaries:
                 self._folders[channel_id] = self._summaries[channel_id]["folder"].split("/", 1)[1]
@@ -698,13 +772,24 @@ class ExportWriter:
         channels = list(self._summaries.values())
         skipped = [SkippedChannel(i, reason) for i, reason in self._skipped.items()]
         head = jsonout.header([], self.query, self.tz)
+        history: dict[str, Any] = {}
+        if self.update is not None:
+            latest = {
+                "created": self._created,
+                "from": jsonout.iso_time(self.update.since, self.tz),
+                "to": head["to"],
+                "new_messages": sum(item["new_messages"] for item in self._readings.values()),
+                "replaced_messages": sum(item["replaced_messages"] for item in self._readings.values()),
+            }
+            history = {"first_created": self.update.first_created, "updates": [*self.update.earlier, latest]}
         data: dict[str, Any] = {
             "tool": TOOL,
             "version": __version__,
             "complete": complete,
             "interrupted": interrupted,
-            "partial": is_partial(skipped, jobs),
+            "partial": is_partial(skipped, jobs) or bool(self._incomplete()),
             "created": self._created,
+            **history,
             "request": {"fingerprint": self._fingerprint} | self._request,
             "query": {
                 "from": head["from"],
@@ -715,6 +800,7 @@ class ExportWriter:
                 "mode": getattr(self.query, "mode", "safe"),
                 "files": self.options.files,
                 "max_file_size": self.options.max_file_size,
+                "max_tokens": self.max_tokens,
             },
             "targets": list(self._target_ids),
             "skipped_channels": [{"id": item.id, "reason": item.reason} for item in skipped],
@@ -737,7 +823,11 @@ class ExportWriter:
         }
         if offsets:
             data["offsets"] = dict(self._offsets)  # bytes of messages.md and messages.jsonl that are finished channels
+            data["readings"] = dict(self._readings)
         return data
+
+    def _incomplete(self) -> tuple[str, ...]:
+        return tuple(channel_id for channel_id, item in self._readings.items() if item["incomplete"])
 
     @staticmethod
     def _counts(channels: Sequence[Mapping[str, Any]], jobs: Sequence[FileJob]) -> dict[str, Any]:
@@ -789,6 +879,7 @@ class ExportWriter:
             skipped=tuple(SkippedChannel(i, reason) for i, reason in self._skipped.items()),
             manifest=data,
             target=self.target,
+            incomplete=self._incomplete(),
         )
 
     def _keep(self) -> set[str]:
@@ -946,6 +1037,24 @@ def _with_paths(result: ChannelMessages, paths: Mapping[str, str]) -> ChannelMes
 
 
 # --- helpers ---------------------------------------------------------------------------------------
+
+
+def _thread_entry(channel: ChannelMessages, thread: ChannelMessages, tz: tzinfo | None) -> dict[str, Any]:
+    """A thread in `channels[].thread_list`: what its header in messages.md says, times to the full."""
+    meta = thread.thread
+    return {
+        "id": thread.channel.id,
+        "name": thread.channel.name,
+        "type": thread.channel.type,
+        "messages": len(thread.messages),
+        "truncated": thread.truncated,
+        "created": None if meta is None else to_local(meta.created, tz).isoformat(),
+        "last_activity": None if meta is None else to_local(meta.last_activity, tz).isoformat(),
+        "archived": meta is not None and meta.archived,
+        "locked": meta is not None and meta.locked,
+        "message_count": None if meta is None else meta.message_count,
+        "tags": [] if meta is None else list(channel.channel.tag_names(meta.applied_tags)),
+    }
 
 
 def _zip_files(path: Path) -> dict[str, list[int]]:

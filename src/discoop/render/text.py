@@ -138,6 +138,12 @@ def markdown(results: Sequence[ChannelMessages], query: Query, tz: tzinfo | None
     return "\n".join("".join(text for text, _ in line) for line in out)
 
 
+def message_lines(message: Message, tz: tzinfo | None = None, link_prefix: str = "") -> list[str]:
+    """One message as it stands in the `md` format (without the blank line after it)."""
+    block = _message(message, tz, True, link_prefix)
+    return "\n".join("".join(part for part, _ in line) for line in block).split("\n")
+
+
 def _summary(result: ChannelMessages, query: Query, tz: tzinfo | None) -> str:
     window = query.window
     start = "all" if window.start is None else _time(window.start, tz)
