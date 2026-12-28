@@ -1036,6 +1036,7 @@ def messages(
         max_tokens=max_tokens,
         update=update,
         overlap=overlap,
+        threads_given=update is not None and _was_given(ctx, "threads"),
     )
     profile_options = (("--profile", profile), ("--save-profile", save_profile))
     check_update_options(request, also=[flag for flag, name in profile_options if name is not None])

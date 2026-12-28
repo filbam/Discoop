@@ -8,7 +8,7 @@ import shutil
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +60,7 @@ class MessagesRequest:
     max_tokens: int | None = None
     update: str | None = None  # the folder of an export to continue in place; it brings the channels and most options
     overlap: str | None = None  # with `update`: how much of the export to read again, e.g. 3d
+    threads_given: bool = False  # with `update`: `threads` was asked for, it is not only the default
 
     def to_argv(self) -> list[str]:
         """Return equivalent CLI arguments starting with 'messages'."""
@@ -521,6 +522,7 @@ def _find_resume(
     return None
 
 
+_SAME_RUN = timedelta(minutes=1)  # an update continued later than this tells that it does not reach until now
 _UNREADABLE = (ExitCode.NO_ACCESS, ExitCode.NOT_FOUND)  # a channel or thread the account cannot read, or that is gone
 
 
@@ -598,6 +600,7 @@ def _update_request(request: MessagesRequest, base: _Existing) -> MessagesReques
     """
     differs = (
         ("--no-threads", not request.threads and base.threads),
+        ("--threads", request.threads_given and request.threads and not base.threads),
         ("--no-files", request.no_files and base.files),
         ("--include-system", request.include_system and not base.include_system),
     )
@@ -805,7 +808,7 @@ class _Run:
         if own is None:
             return  # skipped (no access, not found)
         search_window = self._search_window(target, window, parent_updated)
-        threads = self._fetch_threads(server, target, names, window, search_window, parent_updated)
+        threads = self._fetch_threads(server, target, names, window, search_window, parent_updated, own)
         if threads is None:
             return  # a forum whose threads cannot be read: skipped
         result = ChannelMessages(server, target, own.messages, own.truncated, threads=tuple(threads.results))
@@ -964,12 +967,13 @@ class _Run:
     def _read_to(self, target: Channel, search_window: Window, problem: bool) -> datetime | None:
         """Up to when the channel and its threads are complete now, for the next update.
 
-        If something could not be read that is no further than before, so the next update looks for it again. In a
-        channel read for the first time nothing is certain then: the start of what was looked through.
+        If something could not be read that is no further than what was certain before, so the next update looks for
+        it again, whatever else was read now. In a channel read for the first time nothing is certain then: the start
+        of what was looked through.
         """
         saved = self._saved(target)
         if problem:
-            return search_window.start if saved is None else saved.read_to
+            return search_window.start if saved is None else saved.known_to
         reached = min(self.window.end, self.created)  # `--to` may be later than now
         return reached if saved is None or saved.read_to is None else max(reached, saved.read_to)
 
@@ -1016,7 +1020,7 @@ class _Run:
         channel's sync state was updated; an update: since the channel was read)."""
         saved = self._saved(target)
         if saved is not None and self.update is not None:
-            return existing_export.search_window(saved.read_to, self.window, self.update.overlap)
+            return existing_export.search_window(saved, self.window, self.update.overlap)
         if not self.request.since_last:
             return channel_window
         return Window(parent_updated if parent_updated is not None else channel_window.start, self.now)
@@ -1051,6 +1055,7 @@ class _Run:
         channel_window: Window,
         search_window: Window,
         parent_updated: datetime | None,
+        own: _Place,
     ) -> _Threads | None:
         """The threads of a channel that has some, oldest first; None if the channel (a forum) is skipped.
 
@@ -1077,6 +1082,7 @@ class _Run:
             self.events.warning(f"Thread list of #{target.name} may be incomplete: {listed.problem}.")
             self.thread_problems += 1
         ordered = sorted(listed.threads, key=lambda t: (t.created, int(t.id) if t.id.isdigit() else 0))
+        silent: list[Thread] = []
         for number, thread in enumerate(ordered, 1):
             self.events.thread(number, len(ordered), target, thread)
             label = f'thread "{thread.name}" ({thread.id}) in #{target.name}'
@@ -1096,13 +1102,39 @@ class _Run:
             if self._went_silent(place, known, label):
                 found.problem = True
                 self.thread_problems += 1
+            elif place.silent:
+                silent.append(thread)
             if place.messages:  # a thread without messages in the window is left out
                 found.results.append(
                     ChannelMessages(
                         server, thread.as_channel(server.id), place.messages, place.truncated, thread=thread
                     )
                 )
+        if unread := self._unread_threads(target, own, ordered, silent):
+            found.problem = True
+            self.thread_problems += len(unread)
+            names_shown = ", ".join(f'"{thread.name}"' for thread in unread[:3]) + (", ..." if len(unread) > 3 else "")
+            self.events.warning(
+                f"Discord lists {len(unread)} {'thread' if len(unread) == 1 else 'threads'} with messages in"
+                f" #{target.name} but returned none of them ({names_shown}). You may lack the Read Message History"
+                " permission there."
+            )
         return found
+
+    def _unread_threads(
+        self, target: Channel, own: _Place, listed: Sequence[Thread], silent: Sequence[Thread]
+    ) -> list[Thread]:
+        """Those of the `silent` threads (Discord returned no message of any age) that must have messages.
+
+        Without the Read Message History permission Discord answers with an empty list, not with an error. A thread
+        whose messages were all deleted looks the same, so it only counts if Discord says that there are some, or if
+        the whole channel is silent, the channel itself and every thread in it.
+        """
+        end = self.window.before_id
+        ended = [t for t in silent if t.last_message_id and int(t.last_message_id) < end]
+        if ended and len(silent) == len(listed) and (own.silent or target.type in FORUM_TYPES):
+            return ended
+        return [t for t in ended if t.message_count]
 
     # -- the end
 
@@ -1122,6 +1154,10 @@ class _Run:
             self._write_waiting()
             for channel, error in zip(self.skipped_channels, self.skipped):
                 self.writer.add_skipped(channel, export.skip_reason(error.code))
+            if self.base is None and self.export_to is not None:
+                loss = existing_export.what_was_not_read(*self.export_to, self.window, self.writer.message_counts)
+                if loss is not None:
+                    self.events.warning(loss)
             exported = self.writer.close(complete=True)
         if self.request.since_last and self.new_sync_updates and user_id is not None:
             syncstate.update_account_channels(user_id, self.new_sync_updates)
@@ -1251,10 +1287,23 @@ def run_messages(
             resume, created, (window, limit, query) = found
         if base is None:
             loss = existing_export.what_would_be_lost(
-                *export_to, channels, window, last=request.last, threads=request.threads, tz=tz
+                *export_to,
+                channels,
+                window,
+                last=request.last,
+                limit=limit,
+                include_system=request.include_system,
+                threads=request.threads,
+                tz=tz,
             )
             if loss is not None:
                 events.warning(loss)
+        elif created < current_now - _SAME_RUN:
+            events.warning(
+                "This continues the update that was interrupted, so it only reaches until"
+                f" {to_local(created, tz).strftime('%Y-%m-%d %H:%M')}. Run the same command once more to add what came"
+                " after that."
+            )
     saved = {channel.id for channel in channels if resume is not None and channel.id in resume.done}
     if saved and request.print_messages:
         assert resume is not None
@@ -1316,8 +1365,27 @@ def run_messages(
 def _tell_about_update(events: Events, request: MessagesRequest, base: _Existing, tz: tzinfo | None) -> None:
     until = to_local(base.end, tz).strftime("%Y-%m-%d %H:%M")
     events.note(f"Updating {base.path}: {len(base.targets)} channels, {base.message_count} messages until {until}.")
+    if base.threads and not base.records_reading:
+        events.note(
+            "It was made by discoop 1.1.0 or older, which does not record threads it could not read. If that run ended"
+            " with exit code 9, use --overlap once with a span that reaches back to its start."
+        )
     if not base.threads:
         events.note("The export was made with --no-threads, so threads are left out of the update too.")
+    if base.since_last:  # only true until the first update
+        names = ", ".join(f"#{channel.result.channel.name}" for channel in base.channels.values())
+        skipped = len(base.targets) - len(base.channels)
+        events.warning(
+            f"The export was made with --since-last, which leaves out channels without news. It has {names}, and only"
+            " these are updated from now on."
+            + (
+                f" {skipped} more could not be read then: what was posted there between the last sync and"
+                f" {'the beginning' if base.start is None else to_local(base.start, tz).strftime('%Y-%m-%d %H:%M')}"
+                " will be missing."
+                if skipped
+                else ""
+            )
+        )
     if base.max_tokens_guessed and request.max_tokens == base.max_tokens:
         events.note(
             f"The export does not say how large its parts/ may be: they are split at {base.max_tokens} estimated"

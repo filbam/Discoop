@@ -242,6 +242,17 @@ def test_targets_that_are_no_export(capsys, world, tmp_path):
     assert world.api_log == [] and not export.staging_path(tmp_path / "nothing").exists()
 
 
+def test_threads_cannot_be_added_to_an_export_without_them(capsys, world, tmp_path):
+    """They would be missing before the update. As a note (hidden with --agent) nobody would know."""
+    first_part(world)
+    out = tmp_path / "export"
+    world.export(out, END_OF_FIRST, GENERAL, threads=False)
+    before = tree(out)
+    code, _, stderr = run(capsys, "messages", "--update", out, "--threads")
+    assert code == 8 and "was made without --threads" in stderr and tree(out) == before
+    assert run(capsys, "messages", "--update", out)[0] == 0
+
+
 def test_options_an_update_takes(capsys, world, out):
     code, stdout, stderr = run(
         capsys, "messages", "--update", out, "--fast", "--delay", "0", "--max-file-size", "0", "--max-tokens", "200"

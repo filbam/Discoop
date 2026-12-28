@@ -187,6 +187,21 @@ def test_an_old_export_written_over_a_change_of_summer_time(tmp_path, world, rea
         assert files[name].encode() == (out / name).read_bytes(), name
 
 
+def test_a_thread_opened_an_hour_after_its_message_near_a_change_of_time(tmp_path, world):
+    """The export has times with both offsets. 12:00 in the Markdown is not the time of the message (11:00 +01:00)
+    just because that would be 12:00 with the offset of the summer."""
+    first_part(world)
+    starter = world.post(GENERAL, at(10, 26, 11, 0), "In winter time")
+    world.open_thread(GENERAL, at(10, 26, 12, 0), "An hour later", on=starter)
+    world.post(starter, at(10, 26, 12, 5), "First")
+    out = tmp_path / "export"
+    world.run(MessagesRequest(channels=(GENERAL,), out_dir=str(out), from_="2026-10-20"), END_OF_FIRST, tz=Summer())
+    as_1_0_0(out)
+    for zone in (Summer(), CET, timezone(timedelta(hours=-7))):
+        threads = existing_export.read(out, tz=zone).channels[GENERAL].result.threads
+        assert next(t.thread.created for t in threads if t.channel.id == starter) == at(10, 26, 12, 0)
+
+
 def test_what_was_cut_short_is_found_in_an_old_export(tmp_path, world):
     """The manifest of 1.0.0 only says that the channel or one of its threads was."""
     ids = first_part(world)
@@ -221,6 +236,29 @@ def test_added_lines_do_no_harm(old):
     warnings: list[str] = []
     base = existing_export.read(old, tz=CET, on_warning=warnings.append)
     assert warnings == [] and base.channels[GENERAL].result.threads[1].thread.locked
+
+
+def test_a_complete_channel_stays_complete_without_readable_markdown(old):
+    """1.0.0 does not say whether the channel itself or a thread was cut short, but here neither was."""
+    shutil.rmtree(old / "channels")
+    (old / "messages.md").unlink()
+    base = existing_export.read(old, tz=CET, on_warning=[].append)
+    assert not any(channel.result.truncated for channel in base.channels.values())
+
+
+def test_a_thread_name_with_a_line_break_does_no_harm(tmp_path, world):
+    ids = first_part(world)
+    world.find(ids["closed"])["name"] = "Room\nchange"
+    out = tmp_path / "export"
+    world.export(out, END_OF_FIRST, GENERAL)
+    want = existing_export.read(out, tz=CET)
+    as_1_0_0(out)
+    warnings: list[str] = []
+    have = existing_export.read(out, tz=CET, on_warning=warnings.append)
+    assert warnings == []
+    assert [t.thread.archived for t in have.channels[GENERAL].result.threads] == [
+        t.thread.archived for t in want.channels[GENERAL].result.threads
+    ]
 
 
 @pytest.mark.parametrize("damage", ["edited", "missing", "not text"])
@@ -365,6 +403,18 @@ def test_missing_messages_are_refused(old):
     assert "messages.jsonl cannot be read" in refused(old).message
 
 
+def test_an_export_without_a_channel_is_refused(old):
+    """`--since-last` writes one if nothing is new. An update of it would report success for ever, with nothing."""
+
+    def nothing(data: dict) -> None:
+        data.update(channels=[])
+        data["request"].update(channels=[])
+
+    change_manifest(old, nothing)
+    (old / "messages.jsonl").write_bytes(b"")
+    assert "has no channel" in refused(old).message
+
+
 def test_more_messages_than_the_manifest_counts_are_fine(old):
     """A crash after messages.jsonl was replaced and before the manifest was."""
 
@@ -412,12 +462,27 @@ def test_window_after():
 def test_search_window():
     whole = Window(START, END_OF_SECOND)
     margin = existing_export.SEARCH_MARGIN
-    assert existing_export.search_window(None, whole, None) == whole
-    assert existing_export.search_window(END_OF_FIRST, whole, None) == Window(END_OF_FIRST - margin, END_OF_SECOND)
-    found = existing_export.search_window(END_OF_FIRST, whole, timedelta(days=2))
-    assert found.start == END_OF_FIRST - margin - timedelta(days=2)
-    assert existing_export.search_window(END_OF_FIRST, whole, timedelta(days=99)).start == START
-    assert existing_export.search_window(START, whole, None).start == START
+    newest = at(10, 30, 9)
+
+    def found(read_to: datetime | None, overlap: timedelta | None = None, *messages: Message) -> Window:
+        result = ChannelMessages(SERVER, Channel("300", FIT, "x", 0), messages or (msg(newest),))
+        return existing_export.search_window(existing_export.SavedChannel(result, "x", read_to), whole, overlap)
+
+    assert found(None) == whole
+    assert found(END_OF_FIRST) == Window(newest - margin, END_OF_SECOND)  # what the clock of the computer said ...
+    assert found(END_OF_SECOND + timedelta(days=9)) == Window(newest - margin, END_OF_SECOND)  # ... does not count
+    assert found(at(10, 25, 9)).start == at(10, 25, 9) - margin  # it stayed behind after a problem
+    assert found(END_OF_FIRST, timedelta(days=2)).start == END_OF_FIRST - margin - timedelta(days=2)
+    assert found(END_OF_FIRST, timedelta(minutes=5)).start == newest - margin
+    assert found(END_OF_FIRST, timedelta(days=99)).start == START
+    assert found(START).start == START
+    # the newest message may be one of a thread; without any nothing is certain
+    channel = ChannelMessages(SERVER, Channel("300", FIT, "x", 0), (msg(at(10, 21, 9)),))
+    with_thread = replace(channel, threads=(thread_of(at(10, 22, 9), "t", msg(newest)),))
+    saved = existing_export.SavedChannel(with_thread, "x", END_OF_FIRST)
+    assert existing_export.search_window(saved, whole, None).start == newest - margin
+    empty = existing_export.SavedChannel(replace(channel, messages=()), "x", END_OF_FIRST)
+    assert existing_export.search_window(empty, whole, None) == whole
 
 
 # --- merging --------------------------------------------------------------------------------------------
@@ -479,9 +544,19 @@ GENERAL_CHANNEL, NEWS_CHANNEL, FORUM_CHANNEL = (Channel(i, FIT, "x", 0) for i in
 ALL = (GENERAL_CHANNEL, NEWS_CHANNEL, FORUM_CHANNEL)
 
 
-def loss(folder: Path, channels=ALL, start=START, end=END_OF_SECOND, last=None, threads=True) -> str | None:
+def loss(
+    folder: Path, channels=ALL, start=START, end=END_OF_SECOND, last=None, threads=True, limit=5000, system=False
+) -> str | None:
     return existing_export.what_would_be_lost(
-        folder, False, channels, Window(start, end), last=last, threads=threads, tz=CET
+        folder,
+        False,
+        channels,
+        Window(start, end),
+        last=last,
+        limit=limit,
+        include_system=system,
+        threads=threads,
+        tz=CET,
     )
 
 
@@ -495,6 +570,20 @@ def test_what_a_normal_export_would_leave_out(old):
     assert "the channels #news, #questions" in loss(old, [GENERAL_CHANNEL])
     assert "the 20 newest messages" in loss(old, start=None, last=20)
     assert "the threads" in loss(old, threads=False)
+    own = manifest_of(old)["channels"][0]["messages"]
+    assert loss(old, limit=own) is None and f"but the {own - 1} newest messages" in loss(old, limit=own - 1)
+
+
+def test_system_messages_would_be_left_out(old):
+    change_manifest(old, lambda data: data["request"].update(include_system=True))
+    assert "the system messages" in loss(old) and loss(old, system=True) is None
+
+
+def test_an_export_made_with_since_last_holds_more_than_its_window_says(old):
+    """`from` is 24 hours before the run, but its messages begin after the last sync of each channel."""
+    change_manifest(old, lambda data: data["request"].update({"since_last": True, "from": at(10, 29, 18).isoformat()}))
+    assert "the last sync .. 2026-10-30 18:00" in loss(old, start=START)
+    assert loss(old, start=None) is None
 
 
 def test_an_odd_manifest_never_stops_a_normal_export(old, tmp_path):

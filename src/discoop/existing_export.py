@@ -22,9 +22,11 @@ A channel or a thread that has messages in the export goes on after the last of 
 the start of the export's window: that costs no request more than any later start (nothing is there in between) and
 cannot miss anything. Threads are looked for from `read_to`, up to when the channel AND its threads are known to be
 complete. An export of 1.1.0 or older does not record it: then it is the end of the export, `end`.
+`read_to` comes from the clock of the computer, which may have been wrong. The IDs of the messages carry Discord's own
+time, so the newest message of the channel tells up to when it was read for sure: threads are looked for from the
+earlier of the two (`SavedChannel.known_to`).
 """
 
-import hashlib
 import json
 import re
 import zipfile
@@ -53,10 +55,10 @@ from discoop.models import (
 from discoop.render import text
 from discoop.snowflake import Window, from_time, localize, to_local, to_time
 
-# Threads are looked for from a little before `read_to`. The clock of this computer, which `read_to` comes from, may be
-# ahead of Discord's, and the thread list comes from a search index that may lag behind [ASSUMPTION]. Without the
-# margin a reply of that moment would never be found: the thread would not count as active since `read_to`.
-SEARCH_MARGIN = timedelta(minutes=10)
+# Threads are looked for from a little before the moment up to which they are known: the thread list comes from a search
+# index that may lag behind [ASSUMPTION]. Without the margin a reply of that moment would never be found: the thread
+# would not count as active since then.
+SEARCH_MARGIN = timedelta(hours=1)
 _PUBLIC_THREAD = 11
 _TAG = "name:"  # the ID of a forum tag of which the export only has the name
 
@@ -73,6 +75,23 @@ class SavedChannel:
 
     def thread(self, thread_id: str) -> ChannelMessages | None:
         return next((t for t in self.result.threads if t.channel.id == thread_id), None)
+
+    @property
+    def newest(self) -> datetime | None:
+        """The time of the newest message of the channel and its threads, by Discord's clock (from its ID)."""
+        ids = [int(part.messages[-1].id) for part in self.result.parts() if part.messages]
+        return to_time(max(ids)) if ids else None
+
+    @property
+    def known_to(self) -> datetime | None:
+        """Up to when the channel and its threads are complete for sure: `read_to`, but not after the newest message.
+
+        `read_to` comes from the clock of the computer. If that was ahead of Discord's at the last run, the replies
+        between the real time and that clock would never be looked for. Where the clock was right the difference costs
+        next to nothing: no thread was active between the two. None: nothing is certain, not even from the start.
+        """
+        newest = self.newest
+        return None if self.read_to is None or newest is None else min(self.read_to, newest)
 
 
 @dataclass(frozen=True)
@@ -93,6 +112,8 @@ class ExistingExport:
     first_created: str
     updates: tuple[Mapping[str, Any], ...]
     digest: str  # SHA-256 of manifest.json
+    records_reading: bool  # False: made by 1.1.0 or older, which did not record threads that could not be read
+    since_last: bool  # made with --since-last and not updated yet
 
     @property
     def message_count(self) -> int:
@@ -101,7 +122,15 @@ class ExistingExport:
     def update(self, overlap: timedelta | None) -> export.Update:
         """What the writer has to know to continue this export."""
         folders = {i: channel.folder for i, channel in self.channels.items() if channel.folder is not None}
-        return export.Update(self.digest, self.end, self.first_created, self.updates, folders, self.servers, overlap)
+        messages = frozenset(
+            (channel_id, None if part is channel.result else part.channel.id, message.id)
+            for channel_id, channel in self.channels.items()
+            for part in channel.result.parts()
+            for message in part.messages
+        )
+        return export.Update(
+            self.digest, self.end, self.first_created, self.updates, folders, self.servers, overlap, messages
+        )
 
 
 # --- from where to go on ------------------------------------------------------------------------------
@@ -124,11 +153,16 @@ def window_after(
     return Window(to_time(lowest), window.end, min_id=lowest)
 
 
-def search_window(read_to: datetime | None, window: Window, overlap: timedelta | None) -> Window:
-    """The window in which an update looks for active threads of a channel."""
-    if read_to is None:
+def search_window(saved: SavedChannel, window: Window, overlap: timedelta | None) -> Window:
+    """The window in which an update looks for active threads of a channel.
+
+    It begins at `SavedChannel.known_to`, and with an `overlap` at least that much before `read_to`.
+    """
+    known_to = saved.known_to
+    if saved.read_to is None or known_to is None:
         return window
-    return Window(_earlier(read_to, SEARCH_MARGIN + (overlap or timedelta()), window.start), window.end)
+    since = min(known_to, _earlier(saved.read_to, overlap or timedelta(), window.start))
+    return Window(_earlier(since, SEARCH_MARGIN, window.start), window.end)
 
 
 def _earlier(when: datetime, span: timedelta, floor: datetime | None) -> datetime:
@@ -241,13 +275,20 @@ def read(path: Path, *, tz: tzinfo | None = None, on_warning: Warn | None = None
         end = min(_time(request["to"]), created)
         start = None if request["from"] is None else _time(request["from"])
         entries = {_id(item["channel"]["id"]): _Entry.parse(item, end) for item in data["channels"]}
+        targets = [_id(i) for i in request["channels"]]
+        if not targets and not entries:
+            raise _refusal(
+                f"The export in {path} has no channel, so there is nothing to continue.",
+                "--since-last leaves out the channels without news. Export the channels with --from to a new folder.",
+            )
+        _refuse_half_replaced(path)
         found = _read_messages(path)
         channels = _saved_channels(path, entries, found, tz, on_warning)
-        if request["since_last"] and start is not None:  # each channel began after the last sync, not at `from`
+        since_last = _flag(request["since_last"])
+        if since_last and start is not None:  # each channel began after its last sync, not at `from`
             times = [m.time for channel in channels.values() for part in channel.result.parts() for m in part.messages]
-            start = min([start, *times])
+            start = min([start, *times, *(channel.read_to for channel in channels.values() if channel.read_to)])
         max_tokens, guessed = _parts_size(path, query)
-        targets = [_id(i) for i in request["channels"]]
         return ExistingExport(
             path=path,
             channels=channels,
@@ -264,7 +305,9 @@ def read(path: Path, *, tz: tzinfo | None = None, on_warning: Warn | None = None
             max_tokens_guessed=guessed,
             first_created=_text(data.get("first_created", data["created"])),
             updates=tuple(dict(item) for item in data.get("updates", ())),
-            digest=hashlib.sha256(raw).hexdigest(),
+            digest=export.digest(raw),
+            records_reading=all("read_to" in item for item in data["channels"]),
+            since_last=since_last,
         )
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise _damaged(path, f"manifest.json does not say what an update needs ({type(e).__name__}: {e})") from e
@@ -293,6 +336,29 @@ def _manifest_bytes(path: Path) -> bytes:
             "Give --update the folder of an export made with --out.",
         )
     return (path / export.MANIFEST).read_bytes()
+
+
+def _half_replaced_by(path: Path) -> dict[str, Any] | None:
+    """The manifest of a run that was interrupted while it replaced the export in `path`, if messages.jsonl there is
+    the one of that run already (it is gone from the staging folder) while manifest.json is still the old one."""
+    staging = export.staging_path(path)
+    data = _manifest_at(staging, False)
+    if data is None or data.get("complete") is not False or not isinstance(data.get("offsets"), dict):
+        return None
+    moved = data["offsets"].get(export.MESSAGES_JSONL) and not (staging / export.MESSAGES_JSONL).exists()
+    return data if moved else None
+
+
+def _refuse_half_replaced(path: Path) -> None:
+    """Refuse an export a normal one was just replacing. The counts cannot tell: the new run may have more messages
+    but begin later. An update that stopped there is fine: it has everything the export had."""
+    data = _half_replaced_by(path)
+    if data is not None and "first_created" not in data:
+        raise _refusal(
+            f"{path} is half replaced: a normal export into it was interrupted at the very end, so its messages and"
+            " its manifest.json do not belong together.",
+            "Run that export (messages ... --out) again to finish it, then update it.",
+        )
 
 
 def _refusal(message: str, hint: str) -> DiscoopError:
@@ -333,7 +399,7 @@ class _Entry:
             read_to = None if item["read_to"] is None else _time(item["read_to"])
         truncated = _flag(item["truncated"])
         own = _flag(item["own_truncated"]) if "own_truncated" in item else None
-        if own is None and not item.get("threads"):
+        if own is None and (not truncated or not item.get("threads")):
             own = truncated
         threads: dict[str, tuple[Thread, bool]] = {}
         for entry in item.get("thread_list", ()):
@@ -633,19 +699,18 @@ class _Zone:
     def __init__(self, tz: tzinfo | None, known: Sequence[datetime]) -> None:
         self.tz = tz
         self.known = known  # times in the zone the export was written in, from messages.jsonl
-        self.offsets = {when.tzinfo for when in known}
         self.same = all(to_local(when, tz).utcoffset() == when.utcoffset() for when in known)
 
     def time(self, shown: datetime, likely: datetime) -> datetime:
         """`likely` is what the time was made from in most cases (the ID of the thread, its last message): it is
         exact, so it is taken if it shows the same minute."""
-        minute = likely.replace(second=0, microsecond=0)
-        if any(minute.astimezone(offset).replace(tzinfo=None) == shown for offset in self.offsets):
-            return likely
         if self.same:
-            return localize(shown, self.tz).astimezone(UTC)
-        nearest = min(self.known, key=lambda when: abs(when.replace(tzinfo=None) - shown))
-        return shown.replace(tzinfo=nearest.tzinfo).astimezone(UTC)
+            zone, when = self.tz, localize(shown, self.tz)
+        else:  # the export was written in another zone: its offset at the message next to that time
+            zone = min(self.known, key=lambda when: abs(when.replace(tzinfo=None) - shown)).tzinfo
+            when = shown.replace(tzinfo=zone)
+        matches = to_local(likely, zone).replace(second=0, microsecond=0, tzinfo=None) == shown
+        return likely if matches else when.astimezone(UTC)
 
 
 # --- what only the Markdown has ------------------------------------------------------------------------
@@ -699,7 +764,7 @@ class _Markdown:
         if not all(self._message(message) for message in messages):
             return False
         for thread_id, place in item.threads.items():
-            found = self._find([f'## thread "{place.name}"', _HEADER, ""])
+            found = self._find([*f'## thread "{place.name}"'.split("\n"), _HEADER, ""])
             if found is None:
                 return False
             times = [None if shown is None else datetime.fromisoformat(shown) for shown in found.group(1, 2)]
@@ -782,18 +847,24 @@ def what_would_be_lost(
     window: Window,
     *,
     last: int | None,
+    limit: int,
+    include_system: bool,
     threads: bool,
     tz: tzinfo | None = None,
 ) -> str | None:
     """A warning for a normal export into an existing one that would leave out something the export has; None if it
-    would not. The export is judged by its manifest alone, and an odd manifest is no reason to fail (or to warn)."""
+    would not. The export is judged by its manifest alone, and an odd manifest is no reason to fail (or to warn).
+    `limit` is `--max-messages`: what a channel has beyond it is left out from the beginning."""
     try:
         data = _manifest_at(path, as_zip)
         if data is None or data.get("complete") is not True:
             return None
+        if not as_zip:  # after an interrupted update the messages reach further than the manifest says
+            data = _half_replaced_by(path) or data
         request = data["request"]
         end = min(_time(request["to"]), _time(data["created"]))
         start = None if request["from"] is None else _time(request["from"])
+        unknown_start = request["since_last"] is True  # each channel began after its last sync, maybe before `from`
         wanted = {channel.id for channel in channels}
         missing = [item["channel"]["name"] for item in data["channels"] if item["channel"]["id"] not in wanted]
         losses = []
@@ -802,15 +873,20 @@ def what_would_be_lost(
         if last is not None:
             losses.append(f"everything but the {last} newest messages of a channel")
         elif window.start is not None and request["last"] is None:  # with --last its start is not known
-            if start is None or window.start.replace(microsecond=0) > start:
+            if start is None or unknown_start or window.start.replace(microsecond=0) > start:
                 losses.append(f"what is older than {_shown(window.start, tz)}")
+        if last is None and any(size > limit for item in data["channels"] for size in _sizes(item, wanted, threads)):
+            losses.append(f"everything but the {limit} newest messages of a channel (--max-messages)")
+        if request["include_system"] is True and not include_system:
+            losses.append("the system messages")
         if window.end < end:
             losses.append(f"what is newer than {_shown(window.end, tz)}")
         if not threads and any(item.get("threads") for item in data["channels"]):
             losses.append("the threads")
         if not losses:
             return None
-        covered = f"{'the beginning' if start is None else _shown(start, tz)} .. {_shown(end, tz)}"
+        begins = "the beginning" if start is None else "the last sync" if unknown_start else _shown(start, tz)
+        covered = f"{begins} .. {_shown(end, tz)}"
         advice = (
             "A zip cannot be continued: to keep it, stop and export to a new file."
             if as_zip
@@ -822,6 +898,48 @@ def what_would_be_lost(
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
+
+
+def what_was_not_read(path: Path, as_zip: bool, window: Window, messages: Mapping[str, int]) -> str | None:
+    """A warning for a normal export that is about to replace an existing one: channels the old one has messages of,
+    but this run has none (no access any more, deleted, an empty answer). None if there are none.
+
+    `messages` are the numbers of messages the new export has, by channel ID, 0 for a channel that was skipped. What
+    was left out by the request itself is the matter of `what_would_be_lost`.
+    """
+    try:
+        data = _manifest_at(path, as_zip)
+        if data is None or data.get("complete") is not True:
+            return None
+        request = data["request"]
+        end = min(_time(request["to"]), _time(data["created"]))
+        start = None if request["from"] is None else _time(request["from"])
+        if window.start is not None and (
+            start is None or request["since_last"] is True or window.start.replace(microsecond=0) > start
+        ):
+            return None
+        if window.end < end:
+            return None
+        lost = [
+            f"#{item['channel']['name']} ({item['messages'] + item.get('thread_messages', 0)} messages)"
+            for item in data["channels"]
+            if messages.get(item["channel"]["id"]) == 0 and item["messages"] + item.get("thread_messages", 0) > 0
+        ]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if not lost:
+        return None
+    return (
+        f"The export that was in {path} had {', '.join(lost)}, and this run could read no message there, so the new"
+        " export is without them. An update (--update) would have kept them."
+    )
+
+
+def _sizes(item: Mapping[str, Any], wanted: set[str], threads: bool) -> list[int]:
+    """The numbers of messages a wanted channel and (in newer manifests) each of its threads have in an export."""
+    if item["channel"]["id"] not in wanted:
+        return []
+    return [item["messages"], *(thread["messages"] for thread in item.get("thread_list", ()) if threads)]
 
 
 def _shown(when: datetime, tz: tzinfo | None) -> str:

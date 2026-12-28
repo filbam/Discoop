@@ -134,6 +134,9 @@ class Reading:
     replaced_messages: int = 0  # ... and those it had, read again (`--overlap`)
 
 
+MessageKey = tuple[str, str | None, str]  # the IDs of the channel, the thread (None: its own message), the message
+
+
 @dataclass(frozen=True)
 class Update:
     """The export in the target that this one continues (`messages --update`). Part of the resume fingerprint: a normal
@@ -146,6 +149,7 @@ class Update:
     folders: Mapping[str, str] = field(default_factory=dict)  # channel ID -> its folder name, also after a rename
     servers: tuple[str, ...] = ()
     overlap: timedelta | None = None
+    messages: frozenset[MessageKey] = frozenset()  # all it has: `_check_update` looks that none is missing
 
 
 @dataclass(frozen=True)
@@ -451,6 +455,7 @@ class ExportWriter:
         self._opened = False
         self._closed = False
         self._resumed = False
+        self._useless = False  # an update found out that the staging folder must not be continued
         self._result: Exported | None = None
         self._request: dict[str, Any] = {}
         self._fingerprint = ""
@@ -475,6 +480,12 @@ class ExportWriter:
     def done(self) -> list[str]:
         """IDs of the finished channels, in export order (also those of an earlier run)."""
         return list(self._summaries)
+
+    @property
+    def message_counts(self) -> dict[str, int]:
+        """The messages of the targets by channel ID, with those of their threads; 0 for a skipped one."""
+        counts = {i: item["messages"] + item.get("thread_messages", 0) for i, item in self._summaries.items()}
+        return {i: 0 for i in self._skipped} | counts
 
     @property
     def pending(self) -> list[str]:
@@ -845,7 +856,7 @@ class ExportWriter:
         return counts | {status: sum(1 for job in jobs if job.status == status) for status in STATUSES}
 
     def _abandon(self) -> Exported:
-        keep = bool(self._summaries or self._skipped or self._resumed)
+        keep = bool(self._summaries or self._skipped or self._resumed) and not self._useless
         if keep:
             self._commit(interrupted=True)
         else:  # nothing worth continuing from
@@ -859,6 +870,8 @@ class ExportWriter:
                 MESSAGES_MD: self._append(MESSAGES_MD, "\n"),
                 MESSAGES_JSONL: self._append(MESSAGES_JSONL, ""),
             }
+        if self.update is not None:
+            self._check_update(self.update)
         self._parts = self._write_parts()
         data = self._manifest(complete=True, interrupted=False, offsets=False)
         final = _dumps(data)
@@ -868,6 +881,42 @@ class ExportWriter:
         else:
             self._publish_folder(keep, final)
         return self._exported(self.target, data, complete=True)
+
+    def _check_update(self, update: Update) -> None:
+        """The last look before an update replaces the export: it is still the one that was read (another run, or a
+        folder that is synchronized between computers, may have changed it meanwhile), and the new messages.jsonl has
+        every message of it, none twice. It is read back from the disk: two runs may have written to the staging
+        folder. If something is wrong the staging folder goes, so that the next run starts from the export again."""
+        try:
+            unchanged = digest((self.target / MANIFEST).read_bytes()) == update.base
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            self._useless = True
+            raise DiscoopError(
+                ExitCode.ERROR,
+                f"The export {self.target} was changed by something else while it was being updated. It was left as"
+                " it is now.",
+                "Run the same update again: it starts from what the folder has now.",
+            )
+        try:
+            written = _message_keys((self.staging / MESSAGES_JSONL).read_bytes())
+        except (KeyError, TypeError, ValueError):
+            written = []
+        have = set(written)
+        if missing := len(update.messages - have):
+            wrong = f"would lose {missing} messages"
+        elif len(have) < len(written) or len(written) != sum(self.message_counts.values()):
+            wrong = "would have messages twice or not at all"
+        else:
+            return
+        self._useless = True
+        raise DiscoopError(
+            ExitCode.ERROR,
+            f"The update {wrong}, so it was thrown away. The export {self.target} was left unchanged.",
+            "Run the update again, and only one at a time for a folder. If it fails again, it is a bug in discoop:"
+            " please report it, and export to a new folder.",
+        )
 
     def _exported(self, path: Path, data: dict[str, Any], *, complete: bool) -> Exported:
         return Exported(
@@ -1154,6 +1203,17 @@ def _is_manifest_data(raw: bytes) -> bool:
     except ValueError:
         return False
     return isinstance(data, dict) and data.get("tool") == TOOL
+
+
+def _message_keys(lines: bytes) -> list[MessageKey]:
+    """The IDs in messages.jsonl, in its order."""
+    items = (json.loads(line) for line in lines.split(b"\n") if line)
+    return [(item["channel"]["id"], item["thread"] and item["thread"]["id"], item["id"]) for item in items]
+
+
+def digest(manifest: bytes) -> str:
+    """What identifies an export, or one state of it (`Update.base`)."""
+    return hashlib.sha256(manifest).hexdigest()
 
 
 def _dumps(data: Any) -> str:

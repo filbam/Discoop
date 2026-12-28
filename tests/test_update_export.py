@@ -283,6 +283,52 @@ def test_an_export_made_with_since_last_can_be_updated(tmp_path, world):
     assert update(world, out, END_OF_SECOND + timedelta(hours=1)).updated["new_messages"] == 0
 
 
+def since_last_export(world: World, folder: Path, *channels: str, **fields: Any) -> Path:
+    """What `--since-last --out` writes: the news between 22 October and END_OF_FIRST."""
+    world.run(MessagesRequest(channels=channels, since_last=True, **fields), at(10, 22, 12, 0))
+    request = MessagesRequest(channels=channels, since_last=True, out_dir=str(folder), **fields)
+    world.run(request, END_OF_FIRST)
+    return folder
+
+
+def test_an_update_tells_which_channels_an_export_made_with_since_last_has(tmp_path, world):
+    first_part(world)
+    out = since_last_export(world, tmp_path / "export", GENERAL, NEWS, threads=False)
+    assert [item["channel"]["id"] for item in manifest_of(out)["channels"]] == [GENERAL]
+    events = Listener()
+    update(world, out, events=events)
+    assert len(events.warnings) == 1 and "It has #project-help, and only these" in events.warnings[0]
+    events = Listener()
+    update(world, out, END_OF_SECOND + timedelta(hours=1), events=events)
+    assert events.warnings == []  # from now on it is like any other
+
+
+def test_threads_an_export_made_with_since_last_could_not_list(tmp_path, world):
+    """Its threads are known up to the last sync, which is long before the `from` of its manifest."""
+    ids = first_part(world)
+    world.post(ids["parser"], at(10, 22, 20, 0), "Between the last sync and all that the export has")
+    world.run(MessagesRequest(channels=(GENERAL,), since_last=True), at(10, 22, 12, 0))
+    world.search_status[GENERAL] = 403
+    out = tmp_path / "export"
+    assert world.run(MessagesRequest(channels=(GENERAL,), since_last=True, out_dir=str(out)), END_OF_FIRST).partial
+    assert "D105 instead of E112" not in texts(out)  # 24 October, in a thread
+    world.search_status.clear()
+    second_part(world, ids)
+    assert not update(world, out).partial
+    assert {"D105 instead of E112", "Between the last sync and all that the export has"} <= set(texts(out))
+
+
+def test_an_empty_export_made_with_since_last_is_refused(tmp_path, world):
+    first_part(world)
+    out = tmp_path / "export"
+    for folder in (None, str(out)):
+        request = MessagesRequest(channels=(NEWS,), since_last=True, threads=False, out_dir=folder)
+        world.run(request, END_OF_FIRST + timedelta(hours=1))
+    assert manifest_of(out)["channels"] == []
+    with pytest.raises(DiscoopError, match="has no channel"):
+        update(world, out)
+
+
 # --- little or nothing new ----------------------------------------------------------------------------------
 
 
@@ -294,7 +340,9 @@ def test_nothing_new(tmp_path, world, kind):
     world.forget()
     outcome = update(world, out)
     assert outcome.updated["new_messages"] == 0 and not outcome.partial
-    assert sum(world.calls.values()) == 1 + 2 + 3 * 2 and world.downloads == Counter()  # one page per channel
+    # the channel list, a page of each text channel, two thread lists per channel; and the forum post with the newest
+    # message, which is where the search for active threads begins
+    assert sum(world.calls.values()) == 1 + 2 + 3 * 2 + 1 and world.downloads == Counter()
     have = tree(out)
     assert have.keys() == saved.keys()
     assert manifest_of(out)["request"]["to"] == "2026-11-03T12:00:00+01:00"  # it reaches further now
@@ -531,7 +579,8 @@ def test_a_channel_that_answers_nothing_at_all_is_not_taken_as_read(tmp_path, wo
     events = Listener()
     assert update(world, out, events=events).partial
     assert len(events.warnings) == 1 and "Read Message History" in events.warnings[0]
-    assert texts(out) == ["The library is closed on Friday"] and read_to(out)[NEWS] == "2026-10-30T18:00:00+01:00"
+    assert texts(out) == ["The library is closed on Friday"]
+    assert read_to(out)[NEWS] == "2026-10-27T08:00:00+01:00"  # its newest message: up to there it is complete
     world.messages[NEWS] = messages
     assert not update(world, out).partial
 
@@ -544,7 +593,7 @@ def test_a_thread_that_answers_nothing_at_all_is_not_taken_as_read(tmp_path, wor
     messages, world.messages[ids["open"]] = world.messages[ids["open"]], []
     outcome = update(world, out)
     assert outcome.partial and outcome.thread_problems == 1
-    assert "I see only ten" in texts(out) and read_to(out)[FORUM] == "2026-10-30T18:00:00+01:00"
+    assert "I see only ten" in texts(out) and read_to(out)[FORUM] == "2026-10-28T16:00:00+01:00"
     world.messages[ids["open"]] = messages
     assert not update(world, out).partial
     world.export(tmp_path / "full", END_OF_SECOND)
@@ -629,12 +678,101 @@ def test_a_thread_that_cannot_be_read_now_is_read_by_the_next_update(tmp_path, w
     assert outcome.partial and outcome.thread_problems == 1
     assert "Recursive descent?" in texts(out) and "Done" not in texts(out)
     assert read_to(out) == {
-        GENERAL: "2026-10-30T18:00:00+01:00", NEWS: "2026-11-03T12:00:00+01:00", FORUM: "2026-11-03T12:00:00+01:00"
+        GENERAL: "2026-10-26T14:00:00+01:00", NEWS: "2026-11-03T12:00:00+01:00", FORUM: "2026-11-03T12:00:00+01:00"
     }  # fmt: skip
     world.status.clear()
     assert update(world, out, END_OF_SECOND + timedelta(days=9)).updated["new_messages"] == 1
     world.export(tmp_path / "full", END_OF_SECOND + timedelta(days=9))
     assert_same_export(out, tmp_path / "full", old_format=kind == "1.0.0")
+
+
+# --- the clock of the computer -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ahead", [timedelta(minutes=50), timedelta(hours=3), timedelta(days=30)])
+def test_a_clock_that_was_ahead_hides_no_reply(tmp_path, world, ahead):
+    """`read_to` is what the clock said. The replies between the real time and that would be missing for good."""
+    ids = first_part(world)
+    out = tmp_path / "export"
+    world.export(out, END_OF_FIRST + ahead)
+    world.post(ids["closed"], END_OF_FIRST + timedelta(minutes=30), "Back in E112")
+    second_part(world, ids)
+    update(world, out)
+    world.export(tmp_path / "full", END_OF_SECOND)
+    assert "Back in E112" in texts(out) and texts(out) == texts(tmp_path / "full")
+
+
+def test_a_clock_that_was_ahead_in_an_update_that_had_a_problem(tmp_path, world):
+    """The problem holds `read_to` back, also behind the messages that were read in spite of it."""
+    ids = first_part(world)
+    out = tmp_path / "export"
+    world.export(out, END_OF_FIRST + timedelta(days=2))
+    world.post(ids["closed"], at(10, 30, 20, 0), "Back in E112")
+    world.post(GENERAL, at(11, 1, 20, 0), "News of the channel")
+    world.search_status[GENERAL] = 403
+    assert update(world, out, at(11, 2, 12, 0)).partial and "News of the channel" in texts(out)
+    world.search_status.clear()
+    update(world, out)
+    assert "Back in E112" in texts(out)
+
+
+# --- the Read Message History permission was missing ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("place", [GENERAL, FORUM])
+def test_a_new_thread_that_answers_nothing_is_a_problem(tmp_path, world, place):
+    """Discord answers with an empty list, not with an error. The thread is not in the export, so only the list of
+    threads says that it has messages."""
+    ids = first_part(world)
+    out = base_export(world, tmp_path / "export")
+    second = second_part(world, ids)
+    thread = second["late thread"] if place == GENERAL else second["post"]
+    if place == FORUM:
+        world.post(thread, at(11, 3, 10, 0), "Until Friday")
+    messages, world.messages[thread] = world.messages[thread], []
+    events = Listener()
+    outcome = update(world, out, events=events)
+    assert outcome.partial and outcome.thread_problems == 1
+    assert len(events.warnings) == 1 and "Read Message History" in events.warnings[0]
+    world.messages[thread] = messages
+    assert not update(world, out, END_OF_SECOND + timedelta(days=5)).partial
+    world.export(tmp_path / "full", END_OF_SECOND + timedelta(days=5))
+    assert_same_export(out, tmp_path / "full")
+
+
+def test_a_silent_forum_is_a_problem_even_if_its_posts_have_no_replies(tmp_path, world):
+    """`message_count` of a post without replies is 0, but the post itself is a message."""
+    world.channel("212", "ideas", 15)
+    out = base_export(world, tmp_path / "export", "today", END_OF_FIRST, "212")
+    post = world.open_thread("212", at(11, 1, 9, 0), "Anybody?")
+    world.post(post, at(11, 1, 9, 0), "Is anybody here?")
+    messages, world.messages[post] = world.messages[post], []
+    assert update(world, out).partial
+    world.messages[post] = messages
+    assert update(world, out).updated["new_messages"] == 1 and "Is anybody here?" in texts(out)
+
+
+def test_an_export_made_without_the_permission_is_completed_later(tmp_path, world):
+    """All of it is empty then, and the first run cannot know it of a channel. Nothing is certain in such a channel."""
+    ids = first_part(world)
+    messages, world.messages = world.messages, {place: [] for place in world.messages}
+    out = tmp_path / "export"
+    assert world.export(out, END_OF_FIRST).partial and texts(out) == []
+    world.messages = messages
+    second_part(world, ids)
+    assert not update(world, out).partial
+    world.export(tmp_path / "full", END_OF_SECOND)
+    assert_same_export(out, tmp_path / "full")
+
+
+def test_a_thread_whose_messages_were_all_deleted_is_no_problem(tmp_path, world):
+    first_part(world)
+    out = base_export(world, tmp_path / "export")
+    thread = world.open_thread(GENERAL, at(11, 1, 9, 0), "Never mind")
+    world.delete(thread, world.post(thread, at(11, 1, 9, 1), "A mistake"))
+    world.find(thread)["message_count"] = 0
+    events = Listener()
+    assert not update(world, out, events=events).partial and events.warnings == []
 
 
 # --- interrupted ---------------------------------------------------------------------------------------------
@@ -679,6 +817,7 @@ def test_an_interrupted_update_leaves_the_export_alone_and_continues(tmp_path, w
     events = Listener()
     outcome = update(world, out, END_OF_SECOND + timedelta(minutes=20), events=events)
     assert events.resumes == [(saved, 3)] and outcome.resumed == saved
+    assert len(events.warnings) == 1 and "only reaches until 2026-11-03 12:00" in events.warnings[0]
     assert not any(f"/channels/{GENERAL}/" in path for path in world.calls)  # not fetched again
     assert outcome.updated["new_messages"] == 8  # also those the first run fetched
     world.export(tmp_path / "full", END_OF_SECOND)  # it reaches until the first run began
@@ -770,6 +909,88 @@ def test_a_crash_in_the_middle_of_publishing_is_repaired_by_the_next_update(tmp_
     assert not outcome.partial and events.warnings == []
     world.export(tmp_path / "full", END_OF_SECOND, max_tokens=200)
     assert_same_export(out, tmp_path / "full", old_format=kind == "1.0.0")
+
+
+@pytest.mark.parametrize("point", ["messages.jsonl", "manifest.json"])
+def test_an_export_another_one_half_replaced_is_refused(tmp_path, world, monkeypatch, point):
+    """A normal export (not an update) was interrupted while it replaced this one. It may have more messages and yet
+    begin later, so the numbers do not tell: the old beginning would be claimed for messages that lack it."""
+    ids = first_part(world)
+    out = base_export(world, tmp_path / "export", "today", at(10, 21, 12, 0), GENERAL, NEWS)
+    second_part(world, ids)
+    request = MessagesRequest(channels=(GENERAL, NEWS), from_="2026-10-21", out_dir=str(out))
+    replace_file = export.replace_file
+
+    def failing(source: Path, target: Path, **options: Any) -> None:
+        if Path(target) == out / point:
+            raise PermissionError(f"{point} is in use")
+        replace_file(source, target, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "replace_file", failing)
+        with pytest.raises(DiscoopError, match="Cannot write the export"):
+            world.run(request, END_OF_SECOND)
+    if point == "messages.jsonl":  # still the messages of the old one
+        assert OLD_QUESTION in texts(out)
+        update(world, out)
+        assert OLD_QUESTION in texts(out)
+        return
+    assert OLD_QUESTION not in texts(out) and manifest_of(out)["request"]["from"] == "2026-10-20T00:00:00+01:00"
+    before = tree(out)
+    with pytest.raises(DiscoopError, match="half replaced") as caught:
+        update(world, out)
+    assert caught.value.code == ExitCode.BAD_ARGS and tree(out) == before
+    world.run(request, END_OF_SECOND)  # as the hint says
+    assert update(world, out).updated["new_messages"] == 0
+
+
+def test_an_export_that_changed_meanwhile_is_not_replaced(tmp_path, world):
+    """By another run, or by a program that keeps the folder of two computers the same."""
+    ids = first_part(world)
+    out = base_export(world, tmp_path / "export")
+    second_part(world, ids)
+    other = Path(shutil.copytree(out, tmp_path / "other"))
+    deleted = world.post(NEWS, at(11, 3, 11, 0), "Only the other run saw this")
+    update(world, other)
+    world.delete(NEWS, deleted)
+
+    class Changes(Listener):
+        def channel_done(self, result: Any) -> None:
+            super().channel_done(result)
+            if self.done == 1:
+                shutil.rmtree(out)
+                shutil.copytree(other, out)
+
+    with pytest.raises(DiscoopError, match="changed by something else"):
+        update(world, out, events=Changes())
+    assert tree(out) == tree(other) and not export.staging_path(out).exists()
+    update(world, out)
+    assert "Only the other run saw this" in texts(out)
+
+
+@pytest.mark.parametrize("what", ["lost", "twice", "garbage"])
+def test_a_result_that_lacks_a_message_is_never_published(tmp_path, world, what):
+    """The last safety net, for example for two updates writing to the same staging folder at once."""
+    ids = first_part(world)
+    out = base_export(world, tmp_path / "export")
+    second_part(world, ids)
+    before = tree(out)
+    lines = export.staging_path(out) / "messages.jsonl"
+
+    class Damages(Listener):
+        def channel_done(self, result: Any) -> None:
+            super().channel_done(result)
+            if self.done == 3:
+                first, second, *rest = lines.read_bytes().splitlines(keepends=True)
+                new = {"lost": [second], "twice": [first, second, second], "garbage": [first, b"x" * len(second)]}
+                lines.write_bytes(b"".join([*new[what], *rest]))
+
+    with pytest.raises(DiscoopError, match="left unchanged"):
+        update(world, out, events=Damages())
+    assert tree(out) == before and not export.staging_path(out).exists()  # the next run does not continue it
+    update(world, out)
+    world.export(tmp_path / "full", END_OF_SECOND)
+    assert_same_export(out, tmp_path / "full")
 
 
 # --- --max-messages ----------------------------------------------------------------------------------------
@@ -1097,6 +1318,59 @@ def test_a_zip_that_would_lose_something_warns_too(tmp_path, world):
     assert events.warnings == []
     world.run(MessagesRequest(channels=(NEWS,), zip_file=str(target), from_="7d"), END_OF_SECOND, events=events)
     assert len(events.warnings) == 1 and "a new file" in events.warnings[0]
+
+
+def overwritten(world: World, folder: Path, *channels: str, **fields: Any) -> list[str]:
+    """The warnings of a normal export into `folder` at END_OF_SECOND."""
+    events = Listener()
+    request = MessagesRequest(channels=channels or (GENERAL, NEWS, FORUM), out_dir=str(folder), **fields)
+    world.run(request, END_OF_SECOND, events=events)
+    return events.warnings
+
+
+def test_an_export_made_with_since_last_is_not_replaced_without_a_warning(tmp_path, world):
+    first_part(world)
+    out = since_last_export(world, tmp_path / "export", GENERAL, NEWS)
+    assert "Read https://www.fit.vut.cz/study/ first." in texts(out)  # 23 October, but its `from` is 29 October
+    warnings = overwritten(world, out, GENERAL, from_="2026-10-28")
+    assert len(warnings) == 1 and "--update" in warnings[0]
+
+
+def test_a_lower_limit_warns_before_it_shortens_the_export(tmp_path, world):
+    first_part(world)
+    out = base_export(world, tmp_path / "export")
+    warnings = overwritten(world, out, from_=FROM, max_messages=3)
+    assert "but the 3 newest messages of a channel (--max-messages)" in warnings[0]
+
+
+@pytest.mark.parametrize("lose", [no_access, lambda world: world.messages.update({NEWS: []})])
+def test_a_normal_export_tells_what_it_could_not_read_any_more(tmp_path, world, lose):
+    """It replaces the old export as asked, but not silently."""
+    first_part(world)
+    out = base_export(world, tmp_path / "export", "today", END_OF_FIRST, NEWS, GENERAL)
+    lose(world)
+    warnings = overwritten(world, out, NEWS, GENERAL, from_=FROM)
+    assert len(warnings) == 1 and "#news (1 messages)" in warnings[0] and "--update" in warnings[0]
+
+
+def test_a_normal_export_over_an_update_that_was_interrupted(tmp_path, world, monkeypatch):
+    """messages.jsonl is that of the update already, the manifest still says 30 October."""
+    ids = first_part(world)
+    out = base_export(world, tmp_path / "export")
+    second_part(world, ids)
+    replace_file = export.replace_file
+
+    def failing(source: Path, target: Path, **options: Any) -> None:
+        if Path(target) == out / "manifest.json":
+            raise PermissionError("in use")
+        replace_file(source, target, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "replace_file", failing)
+        with pytest.raises(DiscoopError):
+            update(world, out)
+    assert "Is it possible?" in texts(out) and manifest_of(out)["request"]["to"] == "2026-10-30T18:00:00+01:00"
+    assert "newer than 2026-10-31 00:00" in overwritten(world, out, from_=FROM, to="2026-10-30")[0]
 
 
 # --- the request ------------------------------------------------------------------------------------------------
