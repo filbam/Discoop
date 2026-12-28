@@ -153,9 +153,9 @@ RULES FOR AI AGENTS
 - To continue an earlier export always use `--update DIR`. Never use `--since-last` or a new `--from` with `--out`
   into a folder that holds an export: that is refused or replaces what the folder has. `--update` needs discoop
   1.2.0 or newer: if `discoop messages --help` does not list it, tell the user to upgrade, never upgrade yourself.
-- An `--update` never changes the export unless it can add everything. Exit code 1 with a hint about --max-messages:
-  run it again with a higher limit. Exit code 9: something could not be read; the export is updated except for that,
-  and the next `--update` tries it again. Run only one export or update of the same folder at a time.
+- If more is new than --max-messages allows, `--update` changes nothing and exits with code 1: run it again with a
+  higher limit. Exit code 9 after `--update`: something could not be read. The rest is updated, the export keeps what
+  it had, and the next `--update` tries again. Run only one export or update of the same folder at a time.
 - Any update notice is informational and normally appears only in a terminal. If you see an update notice or
   the `discoop doctor` `update` row showing a newer release, tell the user about it; never run
   `uv tool upgrade` or `uv tool install`, and never reinstall `discoop` yourself.
