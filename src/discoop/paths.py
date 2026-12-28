@@ -17,6 +17,11 @@ def config_dir() -> Path:
     return Path(_dirs.user_config_dir)
 
 
+def lock_dir() -> Path:
+    """Where the runs of this computer tell each other which export they are writing (`lock`)."""
+    return data_dir() / "locks"
+
+
 def documents_dir() -> Path:
     """The user's Documents folder: Windows (also when moved), macOS ~/Documents, Linux XDG or ~/Documents."""
     return Path(user_documents_dir())

@@ -32,6 +32,8 @@ def isolated_env(tmp_path, monkeypatch):
     keyring.set_keyring(memory)
     monkeypatch.setattr("discoop.paths.data_dir", lambda: tmp_path / "data")
     monkeypatch.setattr("discoop.paths.config_dir", lambda: tmp_path / "config")
+    # beside tmp_path: many tests look at everything there is in it
+    monkeypatch.setattr("discoop.paths.lock_dir", lambda: tmp_path.with_name(f"{tmp_path.name}-locks"))
     monkeypatch.setattr("discoop.paths.documents_dir", lambda: tmp_path / "documents")
     monkeypatch.delenv("DISCOOP_AGENT", raising=False)
     monkeypatch.setenv("DISCOOP_NO_UPDATE_NOTIFIER", "1")

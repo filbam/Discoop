@@ -95,6 +95,7 @@ from discoop.attachments import (
     stored_files,
 )
 from discoop.errors import DiscoopError, ExitCode
+from discoop.lock import TargetLock
 from discoop.models import Attachment, Channel, ChannelMessages
 from discoop.render import Query, jsonout, text
 from discoop.snowflake import to_local
@@ -455,6 +456,7 @@ class ExportWriter:
         self._opened = False
         self._closed = False
         self._resumed = False
+        self._lock: TargetLock | None = None
         self._useless = False  # an update found out that the staging folder must not be continued
         self._result: Exported | None = None
         self._request: dict[str, Any] = {}
@@ -503,12 +505,14 @@ class ExportWriter:
     def __exit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
-        if self._opened and not self._closed:
-            try:
+        try:
+            if self._opened and not self._closed:
                 self.close(complete=False)
-            except (OSError, DiscoopError):
-                if exc is None:
-                    raise
+        except (OSError, DiscoopError):
+            if exc is None:
+                raise
+        finally:
+            self._release()
 
     # -- steps
 
@@ -526,11 +530,16 @@ class ExportWriter:
         self._target_ids = [channel.id for channel in channels]
         self._request = _request(channels, self.query, self.options, self.tz, self.update)
         self._fingerprint = _digest(self._request, self._folders, self.update)
-        with self._io():
-            if resume is None:
-                self._start()
-            else:
-                self._resume(resume)
+        self._lock = TargetLock(self.target)
+        try:
+            with self._io():
+                if resume is None:
+                    self._start()
+                else:
+                    self._resume(resume)
+        except BaseException:
+            self._release()
+            raise
         self._opened = True
 
     def fetch_files(self, results: Sequence[ChannelMessages]) -> None:
@@ -654,7 +663,12 @@ class ExportWriter:
         with self._io():
             self._result = self._finish() if complete else self._abandon()
         self._closed = True
+        self._release()
         return self._result
+
+    def _release(self) -> None:
+        if self._lock is not None:
+            self._lock.release()
 
     # -- internals
 
