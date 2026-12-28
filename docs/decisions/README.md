@@ -31,13 +31,14 @@ Decisions that are not yet resolved are in [design.md, section 15](../design.md#
 | [0017](0017-reliable-export-and-partial-success.md) | Resilient export and partial result | Accepted | 2026-11-04 |
 | [0018](0018-logging.md) | Optional diagnostic logging (`--debug`, `--log`) | Accepted | 2026-11-04 |
 | [0019](0019-threads.md) | Threads and forum posts (basis: [probe](../analyses/thread-probe-2026-11-04.md)) | Accepted | 2026-11-04 |
-| [0020](0020-since-last.md) | Incremental download (`--since-last`) | Accepted | 2026-11-04 |
+| [0020](0020-since-last.md) | Incremental download (`--since-last`) | Accepted, continuing an existing export moved to ADR 0027 | 2026-11-04 |
 | [0021](0021-english-only-repository.md) | English-only repository | Accepted | 2026-11-04 |
 | [0022](0022-browser-login.md) | Browser login `discoop login --browser` | Accepted | 2026-11-10 |
 | [0023](0023-version-and-single-source.md) | Version 1.0.0 and single source of truth | Accepted | 2026-11-10 |
 | [0024](0024-releases-tags-and-stable-branch.md) | Releases, tags, and the `stable` branch | Accepted | 2026-11-12 |
 | [0025](0025-update-notifier.md) | Update notifier | Accepted | 2026-11-12 |
 | [0026](0026-parallel-tests.md) | Parallel tests by default (`pytest-xdist`, `-n auto --dist worksteal`) | Accepted | 2026-11-12 |
+| [0027](0027-update-an-export-in-place.md) | Update an export in place (`messages --update DIR`) | Accepted | 2026-12-28 |
 
 ## Template
 

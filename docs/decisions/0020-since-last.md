@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-11-04
 - **Decided by:** the user
+- **Later change (2026-12-28):** to continue an existing export folder use `--update` ([ADR 0027](0027-update-an-export-in-place.md)). `--since-last` with `--out` or `--zip` is refused when the target already holds an export, because it would replace it with only the new messages. Everything else here still applies.
 
 ## Context
 

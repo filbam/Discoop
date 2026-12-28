@@ -5,9 +5,9 @@ of study information. Personal project for study purposes.
 
 **Warning:** scraping violates Discord's Terms of Service. You use the tool at your own risk; account suspension is possible.
 
-**Status:** first `1.x` release (run `discoop --version` or see [CHANGELOG.md](CHANGELOG.md)); partly verified on a real account on Windows 10 (see the login and [analysis](docs/analyses/) notes; Linux and macOS untested; live GitHub Actions release runs and GitHub Release update checks await the first workflow-driven release). Working features include `login` (QR code in terminal, `--browser` window, or `--token`), `status`, `logout`,
+**Status:** first `1.x` release (run `discoop --version` or see [CHANGELOG.md](CHANGELOG.md)); partly verified on a real account on Windows 10 (see the login and [analysis](docs/analyses/) notes; Linux and macOS untested; `messages --update` tested only against a fake server so far). Working features include `login` (QR code in terminal, `--browser` window, or `--token`), `status`, `logout`,
 `servers`, `channels`, `threads`, `config`, `messages` (printing messages to console, downloading attachments and resilient export to folder
-or zip with manifest and automatic resume, download modes `safe` and `fast`, incremental download `--since-last`, token splitting `--max-tokens`), interactive terminal user interface `discoop ui` (TUI), passive GitHub release update notifications (CLI, TUI, and `doctor`), diagnostics `doctor`, diagnostic logging, profile management, and reference `discoop agent-guide`. Threads and forums are fully supported.
+or zip with manifest and automatic resume, download modes `safe` and `fast`, continuing an existing export in place with `--update`, incremental download `--since-last`, token splitting `--max-tokens`), interactive terminal user interface `discoop ui` (TUI), passive GitHub release update notifications (CLI, TUI, and `doctor`), diagnostics `doctor`, diagnostic logging, profile management, and reference `discoop agent-guide`. Threads and forums are fully supported.
 
 ## Installation
 
@@ -142,7 +142,7 @@ Messages to console (last 24 hours by default, from oldest):
 ```
 discoop messages -s "VUT FIT" -c isc-public              # last 24 h (safe mode, including threads)
 discoop messages -s "VUT FIT" -c isc-public --no-threads  # disable downloading threads
-discoop messages -s "VUT FIT" -c isc-public --since-last  # only new messages since last export
+discoop messages -s "VUT FIT" -c isc-public --since-last  # only new messages since the last --since-last run
 discoop messages -s "VUT FIT" -c isc-public --fast       # fast mode (100 messages/batch)
 discoop messages -s "VUT FIT" -c isc-public --from 7d
 discoop messages -c 1286436864789843999 --from 2026-10-01 --to 2026-10-31
@@ -161,6 +161,8 @@ discoop messages -s "VUT FIT" -c isc-public --out exports/isc --print    # save 
 discoop messages -s "VUT FIT" -c isc-public --out exports/isc --no-files # text and manifest only
 discoop messages -s "VUT FIT" -c isc-public --out exports/isc --max-file-size 10 # skip files > 10 MB
 discoop messages -s "VUT FIT" -c isc-public --out exports/isc --max-tokens 50000 # split into parts/part-NNN.md
+discoop messages --update exports/isc                    # add what is new since then to that export
+discoop messages --update exports/isc --overlap 3d       # and read its last 3 days again (edits, reactions, pins)
 discoop messages --save-profile fit-study -s "VUT FIT" -c "isc-*" --from 7d      # save profile
 discoop messages --profile fit-study                                             # load profile
 ```
@@ -172,16 +174,35 @@ discoop messages --profile fit-study                                            
 - `--from`/`--to`: date (`2026-10-01`), datetime (`2026-10-01T14:00`), relative time (`48h`, `7d`, `2w`),
   `now`, and for `--from` also `all` (entire history). Time is local; a bare date in `--to` covers the entire day.
 - `--last N`: N newest messages, from entire history when `--from` is omitted.
-- `--max-messages N` (default 5000 per channel): protects against huge outputs.
-- `--out DIR` / `--zip FILE`: creates a folder or zip containing `manifest.json`, `messages.md`, `messages.jsonl`, `channels/*.md`, and attachments in `files/<channel>/`. Repeated export into an existing destination reuses already downloaded files. Without `--out`/`--zip`, attachments are only Discord CDN links, which expire after 12 to 24 h.
+- `--max-messages N` (default 5000 per channel): protects against huge outputs. An `--update` that reaches it changes nothing and ends with exit code `1`, because the messages before the limit would be missing.
+- `--out DIR` / `--zip FILE`: creates a folder or zip containing `manifest.json`, `messages.md`, `messages.jsonl`, `channels/*.md`, and attachments in `files/<channel>/`. Repeated export into an existing destination reuses already downloaded files, but replaces the messages with those of the new run; Discoop warns first if something would be left out. Without `--out`/`--zip`, attachments are only Discord CDN links, which expire after 12 to 24 h.
 - `--threads` / `--no-threads`: downloading threads and forum posts (enabled by default). Forums require threads enabled.
-- `--since-last`: incremental downloading – resumes from the last successful export of each channel (state stored in `sync-state.json`). Mutually exclusive with `--from`, `--to`, and `--last`. A channel with no new messages since the last run is skipped without requests (a channel with threads skips only its own messages, its threads continue to be read; forums are never skipped).
+- `--update DIR`: adds the newer messages to an existing export folder (see [Continuing an existing export](#continuing-an-existing-export)). `--overlap SPAN` (`48h`, `3d`, `2w`) reads the end of the export again.
+- `--since-last`: incremental downloading – resumes from the last successful `--since-last` run of each channel (state stored in `sync-state.json`) and gives only the new messages. With `--out`/`--zip` it needs a new target: into an existing export it is refused, use `--update`. Mutually exclusive with `--from`, `--to`, and `--last`. A channel with no new messages since the last run is skipped without requests (a channel with threads skips only its own messages, its threads continue to be read; forums are never skipped).
 - `--max-tokens N`: with both `--out` and `--zip`, adds `parts/part-NNN.md` files to the export, splitting `messages.md` into parts of at most N estimated tokens (splits only between messages; individual messages stay intact). Fails with an error without `--out`/`--zip`.
 - `--profile NAME` / `--save-profile NAME`: load and save a named parameter profile.
 - **Resilient export and exit code `9` (`PARTIAL`):**
   - The export is written channel by channel into a temporary staging folder `<destination>.partial`. The finished export is published only upon successful completion of the entire run, so a previous finished export is never damaged.
   - If the export was interrupted (Ctrl+C, network outage), rerunning the same command automatically resumes from unsaved channels without re-downloading finished ones.
   - If some channels are inaccessible (HTTP 403 `NO_ACCESS` / 404 `NOT_FOUND`), a thread is skipped, or an attachment download fails, Discoop faithfully returns exit code `9` (`ExitCode.PARTIAL`) and prints recommendations for the user/agent.
+
+### Continuing an existing export
+
+You exported a channel some time ago and want to add what came since, in the same folder:
+
+```
+discoop messages -s "VUT FIT" -c isc-public --from 2026-09-14 --out exports/isc   # once
+discoop messages --update exports/isc                                             # whenever you want the news
+```
+
+- **Nothing else is needed.** The channels, the start and the options (threads, files, system messages, size limits) come from the export itself. It also works for exports made by Discoop 1.0.0 and 1.1.0. Allowed besides `--update` are `--overlap`, `--max-messages`, `--max-file-size`, `--max-tokens`, `--safe`/`--fast`, `--delay` and `--progress-json`; options that contradict the export are refused with exit code `8`.
+- **The result is one continuous export:** the new messages are merged into `messages.md`, `messages.jsonl`, `channels/` and `parts/`, new messages in old threads and new threads included, and `manifest.json` describes the whole. Files that are there already are not downloaded again.
+- **The export stays untouched until everything new is there.** After Ctrl+C or a network failure run the same command again: it continues. An update that continued reaches only until the interrupted one began, and says so; run it once more for the rest.
+- **Exit code `9`** means that something could not be read (a channel without access, a thread, a file). What the export had stays, and the next update looks for the missing part again.
+- **Edits, reactions, pins:** a plain update does not look at messages it already has. `--overlap 3d` reads the last 3 days of the export again and takes the new versions. Messages deleted on Discord always stay in the export.
+- **Not possible:** a zip (unpack it and update the folder), an export made with `--last N`, two runs with the same target at once, and the TUI, which has no update.
+- **First time on an important export:** make a copy of the folder before, and if a sync program (Google Drive, OneDrive) looks after it, let it finish. Updates were tested only against a fake server so far ([ADR 0027](docs/decisions/0027-update-an-export-in-place.md)).
+- An export made by 1.0.0 or 1.1.0 that ended with exit code `9` may lack threads without saying so. One `--update` with an `--overlap` back to its start (for example `--overlap 12w`) finds them.
 
 API verification via prototype is described in [prototype/README.md](prototype/README.md).
 

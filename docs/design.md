@@ -172,6 +172,8 @@ discoop messages -c CHANNEL [-c CHANNEL ...] [-s SERVER]
                  [--max-messages N] [--delay SEC]
                  [--safe | --fast] [--progress-json]
                  [--max-tokens N] [--profile NAME] [--save-profile NAME]
+discoop messages --update DIR [--overlap SPAN] [--max-messages N] [--max-file-size MB]
+                 [--max-tokens N] [--safe | --fast] [--delay SEC] [--progress-json]
 ```
 
 **Channel selection:**
@@ -185,6 +187,7 @@ discoop messages -c CHANNEL [-c CHANNEL ...] [-s SERVER]
 - Default window is `--from 24h --to now`. The entire history is not downloaded by accident, only via `--from all`.
 - `--last N` returns the last N messages.
 - `--since-last` returns only messages since the last successful run for the given channel (section 9).
+- `--update DIR` adds the messages that are new since then to an existing export folder (below and section 9).
 
 **Output:**
 - Without `--out`/`--zip`, output goes to the console. With `--out`/`--zip`, only a summary is printed to the console;
@@ -197,6 +200,7 @@ Examples:
 discoop messages -s "VUT FIT" -c isc-public --from 7d
 discoop messages -c 1286436864789843999 --from 2026-10-01 --to 2026-10-31 --zip D:\exports\isc-october.zip
 discoop messages -c "isc-*" --since-last --agent
+discoop messages --update exports/isc --overlap 3d
 ```
 
 **Implemented (steps 2–6, status as of 2026-11-04):**
@@ -225,9 +229,17 @@ discoop messages -c "isc-*" --since-last --agent
     - `[ASSUMPTION]` `last_message_id` of a text channel is reliable (advances with every new message): confirmed on two samples from thread probe and verified on a real account on 2026-11-04 (20 out of 25 readable channels matched, in 4 it pointed to a newer message, in 1 the message was newer than the field; [analysis](analyses/real-account-check-2026-11-04.md)).
   - After an interrupted and resumed run, channels saved by the interrupted run keep their old state and will be downloaded again on the next `--since-last` (duplicates, nothing lost). The run alerts to this with a note.
   - Preventive free disk space check before downloading attachments for each channel: calculates only what will actually be downloaded (`ExportWriter.bytes_to_download`), and rejects with exit code 1 if less than a 50 MB safety margin remains (`service._check_disk_space`).
+- **Continuing an export in place, `--update DIR` ([ADR 0027](decisions/0027-update-an-export-in-place.md), 2026-12-28):**
+  - The folder is resolved like `--out`. Channels, start, threads, files, system messages, `--max-file-size` and `--max-tokens` come from the export. `--max-messages` is that of the export, but at least 5000, unless it is typed.
+  - Refused with code 8 before the first request: `-c`, `-s`, `--from`, `--to`, `--last`, `--since-last`, `--out`, `--zip`, `--print`, `--profile`, `--save-profile`; `--threads`, `--no-threads`, `--no-files` and `--include-system` where the export was made differently; `--overlap` without `--update`.
+  - Refused targets (code 8): a missing folder, something that is no export, a zip, an unfinished export, one made with `--last`, one without a channel, a damaged one (messages missing, a line that is no message), and one a normal export was just replacing when it was interrupted.
+  - The summary has `new_messages`, `replaced_messages` (every message read again by `--overlap`, changed or not), `updated_from` and `updated_to` besides the totals of the whole export.
+  - Exit codes: `0` also without news; `1` if `--max-messages` was reached, the export changed meanwhile, or another run is writing it (the export is left as it is); `9` if a channel, a thread or a file could not be read (what the export had stays).
+  - `--since-last` with `--out`/`--zip` is refused with code 8 before the first request if the target holds an export.
+  - A normal export into an existing one still replaces it. It warns before the first request if that leaves out an earlier start, a later end, channels, threads, system messages or messages beyond `--max-messages`, and at the end if a channel of the old export could not be read this time.
 - **Token splitting and token estimation:**
   - The `--max-tokens N` option (with `--out` and `--zip`; without them code 8 before calling API) splits `messages.md` into numbered parts `parts/part-NNN.md` with a header `<!-- discoop part X of Y -->`. Splitting occurs only at boundaries of messages and channel/thread headings: a message with a line `# Heading` stays intact. Limitation: a line in the message body that exactly looks like `[2026-01-01 10:00] x` right after an empty line cannot be distinguished from a message header. A message larger than the limit goes into a part by itself with a warning.
-  - Parts are created only upon completing the export in the staging folder and published together with other files (both into folder and zip), so a crash before the end leaves no `parts/` at the destination. On repeated export into a folder, old `parts/part-*.md` are replaced with new ones (or deleted if there are none). Parts are not in the manifest, and `--max-tokens` is not part of the resume fingerprint.
+  - Parts are created only upon completing the export in the staging folder and published together with other files (both into folder and zip), so a crash before the end leaves no `parts/` at the destination. On repeated export into a folder, old `parts/part-*.md` are replaced with new ones (or deleted if there are none). The parts are not listed in the manifest, only their size is (`query.max_tokens`, since 1.2.0, so that an update keeps it), and `--max-tokens` is not part of the resume fingerprint.
   - The export summary displays a line with estimated tokens `tokens: ~... (estimate, about 4 characters per token)`.
 - **Named profiles in CLI:**
   - Options `--profile NAME` (loading with override capability) and `--save-profile NAME` (saving settings before execution), commands `discoop profiles` and `discoop profiles delete NAME`.
@@ -369,7 +381,7 @@ Interactive terminal user interface (TUI) built on the Textual library (P16, P17
 - After mount, a separate thread worker (`exit_on_error=False`, outside the `net` worker group so it does not compete with or get cancelled with Discord network workers; injectable seam on `DiscoopApp` for testing) checks for a newer GitHub release via `update_check.py`.
 - The TUI check is not limited by `notified_at` and never writes `notified_at`. When a newer release is found, it logs once per session in the Log pane: `New release <latest> is available (you have <current>). Quit and run: uv tool upgrade discoop. Release notes: <url>`.
 
-**Known limitations:** TUI lacks `--since-last` and `--max-tokens`; Esc during a running HTTP request takes effect only after it finishes (timeout 20 s); pauses during attachment retry cannot be interrupted immediately; Footer does not fit completely in 80 columns width; CLI command always includes `--delay` from config. Running `discoop ui` on a real account and QR login in TUI were confirmed by the user on 2026-11-04 ([analysis](analyses/real-account-check-2026-11-04.md)), and `discoop ui` was started again on 2026-11-10 with no reported issues ([browser-login.md](analyses/browser-login.md) section 7). Individual TUI browser-login steps (`b`, `Esc`, captcha redirection), Ctrl+C in TUI, forum selection and Threads toggle on a real account, and Linux or macOS remain unverified.
+**Known limitations:** TUI lacks `--update`, `--since-last` and `--max-tokens`; Esc during a running HTTP request takes effect only after it finishes (timeout 20 s); pauses during attachment retry cannot be interrupted immediately; Footer does not fit completely in 80 columns width; CLI command always includes `--delay` from config. Running `discoop ui` on a real account and QR login in TUI were confirmed by the user on 2026-11-04 ([analysis](analyses/real-account-check-2026-11-04.md)), and `discoop ui` was started again on 2026-11-10 with no reported issues ([browser-login.md](analyses/browser-login.md) section 7). Individual TUI browser-login steps (`b`, `Esc`, captcha redirection), Ctrl+C in TUI, forum selection and Threads toggle on a real account, and Linux or macOS remain unverified.
 
 ### 4.9 `doctor`
 
@@ -475,9 +487,11 @@ Modifications compared to raw data:
   "links": [{"kind": "link", "url": "…", "title": "…"}],
   "reactions": [{"emoji": "✅", "count": 3}],
   "pinned": false,
-  "has_thread": false
+  "has_thread": false,
+  "started_thread": null
 }
 ```
+`started_thread` (since 1.2.0) is `{"id", "name", "message_count"}` of the thread that was started from the message; until 1.1.0 only `has_thread` said that there is one.
 Author name is `global_name`, or if missing, `username`. Server nicknames are not provided by the REST API (analysis, section 9).
 
 ### 6.3 Where output goes: console, folder, zip
@@ -503,6 +517,19 @@ vutfit_2026-11-03_1200/
 ```
 Attachment paths in `.md` and `.jsonl` are relative (`files/...`). In `channels/*.md` they have the prefix `../files/...`.
 
+**Manifest fields for continuing an export** (since 1.2.0, [ADR 0027](decisions/0027-update-an-export-in-place.md); an older export without them can be updated too):
+
+| Field | Meaning |
+|---|---|
+| `channels[].read_to` | up to when the channel and its threads are complete; `null`: not even from the start. It stays behind if something could not be read |
+| `channels[].own_truncated` | the channel itself was cut short by `--max-messages` (`truncated` also covers its threads) |
+| `channels[].thread_list` | the threads in the export: `id`, `name`, `type`, `created`, `last_activity`, `archived`, `locked`, `tags`, `message_count`, `messages`, `truncated` |
+| `query.max_tokens` | the size of `parts/`, `null` without them |
+| `first_created` | `created` of the run that began the export (only after an update) |
+| `updates` | one entry per update: `created`, `from`, `to`, `new_messages`, `replaced_messages` |
+
+`partial` is also `true` if a thread could not be read.
+
 **Export rules and chosen defaults (step 3):**
 - **Destination protection:** destination folder or zip must not overwrite existing files that do not originate from a discoop export (checks presence of `manifest.json` with `"tool": "discoop"`). An invalid destination exits with code `8` before querying Discord.
 - **Repeated export:** files with matching `attachment_id` and size are not re-downloaded into an existing folder or zip (`present`).
@@ -514,6 +541,7 @@ Attachment paths in `.md` and `.jsonl` are relative (`files/...`). In `channels/
   - If a work-in-progress `<target>.partial` exists when starting an export and its fingerprint (`request_fingerprint`) matches the request, the command automatically skips finished channels and their attachments and continues downloading the remaining channels. The fingerprint also covers `threads` and `since_last`: an interrupted export with threads does not continue as a run with `--no-threads`, and a normal run does not resume a `--since-last` run (and vice versa); it starts from scratch. Download mode and `--max-tokens` do not affect the fingerprint.
   - Relative windows are calculated from the original run creation time (`Resume.created`).
   - The `--print` option combined with resume is rejected before downloading messages.
+- **One run per target:** `lock.py` holds a lock of the operating system for the target while an export is written. A second run with the same target ends with code 1. It holds on one computer, not between computers that share a folder.
 - **Zip compression:** text files (`manifest.json`, `*.md`, `messages.jsonl`) are compressed (`ZIP_DEFLATED`), while attachments in `files/` are uncompressed (`ZIP_STORED`), since most media (images, videos, PDFs) are already compressed.
 
 ## 7. Attachments
@@ -566,6 +594,15 @@ Detailed verification of Discord API behavior on a user account is described in 
   - After an interrupted and resumed run, channels saved by the interrupted run keep their old state and will be downloaded again next time (duplicates, nothing lost).
   - Disk space check: before downloading attachments of each channel, what will actually be downloaded is calculated (`ExportWriter.bytes_to_download`) and compared with free space via `shutil.disk_usage`. If less than a 50 MB safety margin remains, the run fails with code 1 before CDN requests.
 
+- `--update DIR` ([ADR 0027](decisions/0027-update-an-export-in-place.md)):
+  - The state is the export itself, not `sync-state.json`. A channel or thread continues from its last message ID + 1; one without a message in the export is read from the start of the window. Every channel is read, whatever its `last_message_id` says.
+  - Threads are looked for with `threads/search` from `read_to` or the newest message the export has of the channel, whichever is earlier, minus one hour (`existing_export.SEARCH_MARGIN`): the clock of the computer may be wrong, and the search index may lag `[ASSUMPTION]`.
+  - `--overlap SPAN` moves these starts back, never before the start of the export.
+  - Messages are merged by ID, the version read now wins, nothing is dropped. A renamed channel keeps its folder. A channel that cannot be read keeps its content (code 9).
+  - An empty answer for a channel or thread the export has messages of, or for listed threads that must have some, counts as unreadable: Discord answers so without the Read Message History permission.
+  - Reaching `--max-messages` is an error (code 1): `fetch_messages` keeps the newest messages, so older ones would be missing in the middle.
+  - Before publishing: `manifest.json` in the target must still have the SHA-256 it had when it was read, and the new `messages.jsonl` must contain every old message, none twice.
+
 **Pacing and CDN downloads:**
 - The tool supports two download modes:
   - **`safe` (default):** safe pacing mimicking user behaviour in the web client. Pagination uses 25 messages (`limit=25`). Between API requests there is random jitter of 2.0 to 4.5 s. Every 5 to 8 requests a longer reading pause (8.0 to 15.0 s) is inserted. When switching to another channel there is a pause of 3.0 to 6.0 s, and between downloading individual attachments from CDN a pause of 1.0 to 3.0 s.
@@ -583,7 +620,7 @@ Detailed verification of Discord API behavior on a user account is described in 
 - `403` with other codes (`10008` from anti-abuse system, `40333` from Cloudflare, …) **is not "no access"**: exits
   with code `1`, the message contains `message` from the response, and the hint is to wait and increase `delay`.
 - `404` (`10003` Unknown Channel): code `4` and hint `discoop channels --refresh`.
-- `200 []` can also mean missing `READ_MESSAGE_HISTORY`. This can only be distinguished by calculating access (decision 9, deferred).
+- `200 []` can also mean missing `READ_MESSAGE_HISTORY`. This can only be distinguished by calculating access (decision 9, deferred). For a channel it is only noticed by an update of an export that has messages of it. Threads that are listed with messages (`message_count`) but return none are a thread problem (warning, code 9) in every run.
 - `403` on a channel without `VIEW_CHANNEL` is **[VERIFIED]** on 2026-11-03: `discoop messages` on channel
   `1549737445002584094` resulted in `NO_ACCESS` (code `5`). The exact code (`50001` or `50013`) is not shown in the output.
 - Other error codes are **[ASSUMPTION]** according to [analyses/channel-access.md](analyses/channel-access.md), section 7.
@@ -630,7 +667,8 @@ Contents:
 - `config.toml`: settings (`browser-path`, `default-server`, `delay`, `export-dir`, `mode`, `update-check`).
 - `profiles.json` (configuration directory): named settings profiles (`server`, `channels`, `from`, `to`, `last`, `mode`), shared between CLI and TUI.
 - `tui-state.json` (configuration directory): TUI state by account ID (selection, time windows, mode, `Folder`/`Name`, threads, dates of last channel exports).
-- `sync-state.json` (data directory): `--since-last` state by account ID, storing `last_message_id` and `updated` timestamp for each channel and thread ([ADR 0020](decisions/0020-since-last.md)). Separated from `cache.db` to survive clearing it.
+- `sync-state.json` (data directory): `--since-last` state by account ID, storing `last_message_id` and `updated` timestamp for each channel and thread ([ADR 0020](decisions/0020-since-last.md)). Separated from `cache.db` to survive clearing it. Neither a normal export nor `--update` reads or writes it.
+- `locks/` (data directory): one empty file per export that is being written right now ([ADR 0027](decisions/0027-update-an-export-in-place.md)).
 - `update-check.json` (data directory): cached GitHub release check (`checked_at`, `latest_version`, `latest_url`, `failed_at`, `notified_at` in Unix seconds) written atomically via `replace_file` (`os.replace`) ([ADR 0025](decisions/0025-update-notifier.md)). Missing or corrupt content counts as an empty cache.
 - `cache.db`: SQLite with tables (schema 2):
   - **now:** `servers`, `channels` (type, category, position, topic, `last_message_id`, forum tags), `threads`, `thread_lists` (since when a channel's thread list has been loaded), and `fetched` (when what was refreshed).
@@ -685,7 +723,7 @@ NOTE FOR AI AGENTS
 | Code | Meaning | Hint in `HINT` |
 |---|---|---|
 | 0 | OK (even if nothing was found; `truncated` is in the output) | |
-| 1 | unexpected error. For `login --browser`: no usable browser, a browser that cannot start, no desktop session, a protocol failure | `--browser-path`, `config set browser-path`, or `discoop login --token` |
+| 1 | unexpected error. For `messages --update`: `--max-messages` was reached, the export changed meanwhile, or another run is writing it (the export is left as it is). For `login --browser`: no usable browser, a browser that cannot start, no desktop session, a protocol failure | `--browser-path`, `config set browser-path`, or `discoop login --token` |
 | 2 | login required / token invalid. For `login --browser`: the window was closed, the time ran out, or Discord did not accept the token | run `discoop login` or `discoop login --browser`. AI agents: tell the user, wait for their consent, then run `discoop login --browser` |
 | 3 | ambiguous name | candidate listing, use ID or `-s` |
 | 4 | server/channel not found | `discoop channels --refresh` |
@@ -724,6 +762,8 @@ Discoop/
       text.py         text for agents, coloured human output, markdown (md)
       jsonout.py      json and jsonl
     export.py         folder + zip + manifest, destination checks and reuse
+    existing_export.py  reading an export back for `--update`, merging, warnings before an export is replaced
+    lock.py           one run at a time per export target
     logs.py           diagnostic logging (setup_logging, teardown_logging, formatter)
     progress.py       calculation of percentages and ETA via snowflake
     profiles.py       management of settings profiles in profiles.json
@@ -741,7 +781,8 @@ Discoop/
       modals.py       modal dialogs (Help, Settings, Login, Preview, TimeWindow)
       discoop.tcss    CSS styles for UI components
   tests/
-    fixtures/         anonymised JSON from analysis
+    fixtures/         anonymised JSON from analysis, an export made by 1.0.0 (made-up content)
+    fake_world.py     a fake Discord that goes on living between two runs, for `--update`
   docs/
 ```
 
@@ -773,6 +814,11 @@ Discoop/
   - `config.py`: the key `browser-path` (section 4.6),
   - `agent_guide.py` and the skill: the rule for AI agents (P33),
   - `tui/modals.py` and `tui/discoop.tcss`: browser login (`b` / `[ Log in with browser (b) ]`, `-browser` view, Esc cancellation) and error hints / captcha pointer in `LoginModal` (tested with Pilot against fakes).
+- **Added on 2026-12-28 (`--update`, [ADR 0027](decisions/0027-update-an-export-in-place.md)):**
+  - `existing_export.py`: `read` (the base and all refusals), `window_after`, `search_window`, `merge`, `what_would_be_lost`, `what_was_not_read`, and the recovery of thread details from the Markdown of 1.0.0 and 1.1.0,
+  - `lock.py`: `TargetLock`,
+  - `export.py`: `Reading`, `Update`, the check before an update is published; `service.py`: `MessagesRequest.update` and `overlap`, `check_update_options`; `cli.py`: the options and the report,
+  - `snowflake.py`: `parse_span`; `render/jsonout.py`: `started_thread`.
 
 ## 14. Implementation roadmap
 
@@ -791,6 +837,7 @@ Discoop/
 4. **Threads and forums**, `threads` (2026-11-04: **done**, ADR 0019).
 5. **Human mode** (Rich), `agent-guide`, help texts, TUI improvements (2026-11-04: **done**).
 6. **`--since-last`**, token splitting, profiles in CLI (2026-11-04: **done**, ADR 0020).
+7. **`--update`**, continuing an existing export in place (2026-12-28: **done**, ADR 0027). Verified only with a fake Discord on Linux: not yet on a real account, a real export, a synchronized folder, Windows or macOS.
 
 Steps 4 through 6 and resilient export ([ADR 0017](decisions/0017-reliable-export-and-partial-success.md)) are verified by fake Discord tests (`httpx.MockTransport`) and partially on a real account on 2026-11-04 ([analysis](analyses/real-account-check-2026-11-04.md)): forum and threads, `threads`, `--since-last`, script interruption and resume, `--max-tokens` with zip, `doctor`, `--debug`/`--log`, `--progress-json`, and running `discoop ui` with QR login. On 2026-11-10 (Windows 10, [browser-login.md](analyses/browser-login.md) section 7), CLI `discoop login --browser` (Chrome `--debug` `source=storage`, Edge `--browser-path`, `--timeout 30` exit code `2`, clean profile/process removal) and starting `discoop ui` were also verified on a real account. Real-account testing still lacks QR on the web page, a real captcha, closing the browser window with X, `Esc` in TUI browser login, the Windows passkey dialog, Edge first-run screens, `source=header`, Discord Settings > Devices, `status` the next day, hard kill, real Ctrl+C from console, Ctrl+C and forum selection in TUI, export of a large forum, a new thread reply between two `--since-last` runs, private threads and HTTP 202, export with many attachments, and Linux or macOS.
 

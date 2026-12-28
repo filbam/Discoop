@@ -5,6 +5,28 @@ versions adhere to [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+An existing export can be continued in place: `discoop messages --update DIR` adds only what is new and leaves one continuous export. `--since-last` can no longer replace an export with only its news.
+
+### Added
+- **`discoop messages --update DIR` (2026-12-28, P37, [ADR 0027](docs/decisions/0027-update-an-export-in-place.md)):**
+  - Channels, start and options come from the export; new messages, new messages in old threads, new threads and new files are merged in. Works for exports of 1.0.0 and 1.1.0 too.
+  - `--overlap SPAN` (`48h`, `3d`, `2w`) reads the end of the export again for edits, reactions and pins.
+  - The export stays untouched until the update is complete; an interrupted one continues with the same command. `--max-messages` reached: exit code 1, nothing changed. Something could not be read: exit code 9, the export keeps what it had, the next update tries again.
+  - Before an update is published, the new `messages.jsonl` is read back: every message the export had must be there, none twice, and the export must not have changed meanwhile.
+  - Summary fields `new_messages`, `replaced_messages`, `updated_from`, `updated_to`.
+- **Manifest and JSON fields:** `channels[].read_to`, `channels[].own_truncated`, `channels[].thread_list`, `query.max_tokens`, after an update `first_created` and `updates`; `started_thread` in every JSON message ([design.md, section 6.3](docs/design.md#63-where-output-goes-console-folder-zip)).
+- **One run per target:** a second export or update with the same target is refused while the first is running (`src/discoop/lock.py`). Before, two runs at once could damage the export without a word.
+- **Tests:** `tests/fake_world.py` (a fake Discord that goes on living between two runs), `test_update_export.py`, `test_update_cli.py`, `test_existing_export.py`, `test_lock.py`, and an export made by 1.0.0 as a fixture.
+
+### Changed
+- **A normal export into an existing one warns** before the first request if it would leave out something the export has, and at the end if a channel of it could not be read this time. It still replaces the export.
+- **Threads that Discord lists with messages but returns none of** are a problem now (warning, exit code 9) instead of being left out silently. The Read Message History permission is probably missing there.
+- `partial` in the manifest is also `true` if a thread could not be read.
+- `discoop agent-guide` and the skill recommend `--update` for continuing an export, say that it needs 1.2.0, and no longer recommend `--since-last` into an export folder.
+
+### Fixed
+- **`--since-last` with `--out` or `--zip` into an existing export no longer loses the history** (2026-12-28): it replaced the export with only the new messages, deleted the files of channels without news, and left an empty export if there was no news at all. It is refused now (exit code 8, before the first request).
+
 ## [1.1.0] - 2026-11-12
 
 Releases through tags, GitHub Releases and the `stable` branch, a passive update notifier in the CLI, the TUI and `discoop doctor`, and a test suite that runs in parallel. Installation now uses `uv tool install git+https://github.com/filbam/Discoop@stable`; an existing install from `main` moves once with `uv tool install --force git+https://github.com/filbam/Discoop@stable`.

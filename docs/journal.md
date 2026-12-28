@@ -4,6 +4,22 @@ Chronological record of work: what was done, what was decided, incidents, and ne
 
 ---
 
+## 2026-12-28
+
+**Continue an existing export in place: `discoop messages --update DIR` (P37, [ADR 0027](decisions/0027-update-an-export-in-place.md)):**
+- **What was done:** the implementation with its tests by a first agent; an independent review of it, by a reviewer without the context of the first one, and the fixes; the documents. New modules `existing_export.py` and `lock.py`; changes in `export.py`, `service.py`, `cli.py`, `snowflake.py` and `render/`. Requirement P37, ADR 0027, `README.md`, `design.md`, `discoop agent-guide` and the skill.
+- **The problem was reproduced first** on the code of 1.1.0 with four failing tests: a later export into the same folder dropped the history, `--since-last` into it deleted a channel without news and emptied an export without news, and after a normal export `--since-last` fetched only 24 hours.
+- **How it was checked:** besides the tests, throwaway scripts ran several thousand random histories against the fake server (`tests/fake_world.py`): odd texts and names, renames, deletions, new threads on old messages, a change of summer time, failures, crashes at random steps, wrong clocks and lost permissions. Each update was compared with what the server had and with a full export.
+- **Bugs the review found and fixed,** each with a test:
+  - Lost without a word: thread replies after a run with a clock that was ahead; threads that answer nothing without the Read Message History permission; an update of an export that a normal one was just replacing when it was interrupted; threads an export made with `--since-last` could not list; an export another computer changed during the update; two runs with the same folder at once (8 of 454 pairs lost messages, 0 of 510 with the lock).
+  - Told wrongly or not at all: success for an export without a channel, `--threads` on an export without them, no warning before a normal export replaced one made with `--since-last`, one with more messages than `--max-messages`, with system messages, or with a channel that cannot be read any more.
+  - Export of 1.0.0: the time of a thread near a change of summer time, a thread name with a line break, a complete channel marked as truncated.
+- **Test expectations that changed with the fixes:** after a problem `read_to` is the newest known message instead of the end of the last run (earlier, so safer), and an update without news costs one request more.
+- **Not verified:** real Discord, a real export of the user, Google Drive, Windows and macOS. The lock uses `msvcrt.locking` on Windows, which ran nowhere yet; its tests run there with the release workflow.
+- **Next:**
+  - The owner tries `--update` on a copy of one real export first, then on the others.
+  - The remaining real-account checks of the entries below.
+
 ## 2026-11-12
 
 **Release 1.1.0 prepared (Claude, [ADR 0023](decisions/0023-version-and-single-source.md), [ADR 0024](decisions/0024-releases-tags-and-stable-branch.md)):**
